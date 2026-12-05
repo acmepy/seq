@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { operationModels, fuzzOperations, fuzzIncludes } from './sql-operations.js';
+import { operationModels, fuzzOperations } from './sql-operations.js';
+import { fuzzIncludes, includeModels } from './sql-includes.js';
 import { FuzzedDataProvider } from '@jazzer.js/core';
 import { SQLiteAdapter } from '../src/adapters/sqlite/SQLiteAdapter.js';
 import { MySQLAdapter } from '../src/adapters/mysql/MySQLAdapter.js';
@@ -31,7 +32,7 @@ export const profiles = [
   ['oracle11', new Oracle11Adapter({ booleanValues: { true: 'S', false: 'N' } })]
 ].map(([name, adapter]) => {
   adapter.connect = () => { throw new Error('Fuzz targets must never connect to a database'); };
-  const models = [FuzzRow, ...operationModels];
+  const models = [FuzzRow, ...operationModels, ...includeModels];
   for (const model of models) adapter.schemas.set(model.tableName, adapter.buildTableDefinition(model, { models }));
   const schema = adapter.schemas.get(FuzzRow.tableName);
   return { name, adapter, dml: adapter.dml, schema };
@@ -77,6 +78,40 @@ function bindings(node) {
   if (node.kind !== 'leaf') return node.children.flatMap(bindings);
   if (['eq', 'ne'].includes(node.operator) && node.values[0] === null) return [];
   return node.values;
+}
+
+// Independent rendering of the predicate tree, used to reject valid-looking SQL
+// whose operators or nested conditions no longer match the input.
+function predicate(node, profile, alias = 'f') {
+  const quote = profile.name === 'mysql' ? '`' : '"';
+  if (node.kind !== 'leaf') {
+    const parts = node.children.map(child => predicate(child, profile, alias)).filter(part => part !== null);
+    if (parts.length === 0) return null;
+    return '(' + parts.map(part => `(${part})`).join(` ${node.kind.toUpperCase()} `) + ')';
+  }
+  const field = FuzzRow.rawAttributes[node.field].field;
+  const col = `${quote}${alias}${quote}.${quote}${field}${quote}`;
+  const value = node.values[0];
+  switch (node.operator) {
+    case 'eq': return value === null ? `${col} IS NULL` : `${col} = ?`;
+    case 'ne': return value === null ? `${col} IS NOT NULL` : `${col} != ?`;
+    case 'gt': return `${col} > ?`;
+    case 'gte': return `${col} >= ?`;
+    case 'lt': return `${col} < ?`;
+    case 'lte': return `${col} <= ?`;
+    case 'like': return `${col} LIKE ?`;
+    case 'notLike': return `${col} NOT LIKE ?`;
+    case 'in': return node.values.length ? `${col} IN (${node.values.map(() => '?').join(', ')})` : '0 = 1';
+    case 'notIn': return node.values.length ? `${col} NOT IN (${node.values.map(() => '?').join(', ')})` : '1 = 1';
+    case 'between': return `${col} BETWEEN ? AND ?`;
+    case 'notBetween': return `${col} NOT BETWEEN ? AND ?`;
+  }
+  throw new Error('Unknown fuzz predicate operator: ' + node.operator);
+}
+
+function expectedWhere(node, profile) {
+  const condition = predicate(node, profile);
+  return condition === null ? '' : ' WHERE ' + condition;
 }
 
 function expected(value, profile) {
@@ -128,9 +163,11 @@ function fuzzWhere(data) {
   if (data.consumeBoolean()) options.limit = data.consumeIntegralInRange(1, 100);
   if (data.consumeBoolean()) options.offset = data.consumeIntegralInRange(0, 100);
   let commonShape;
+  const predicates = [];
   for (const profile of profiles) {
     const { dml, schema, adapter, name } = profile;
     const result = dml._buildWhere(input, schema, 'f');
+    predicates.push({ name, sql: result.sql, expected: expectedWhere(node, profile) });
     assert.deepEqual(result.params, bindings(node).map(item => expected(item, profile)), name + ': parameter order or conversion');
     assert.equal(dml._buildWhere(where(node, true), schema, 'f').sql, result.sql, name + ': SQL text depends on bound strings');
     const shape = result.sql.replaceAll('`', '"');
@@ -147,6 +184,9 @@ function fuzzWhere(data) {
       assert.deepEqual(inspect(converted, true), result.params.map((_, index) => String(index + 1)), 'Oracle bind numbering');
     }
     assert.ok(adapter._pool == null && adapter._db == null, 'Fuzzing unexpectedly opened a database');
+  }
+  for (const { name, sql, expected } of predicates) {
+    assert.equal(sql, expected, name + ': predicate operators and nested conditions');
   }
 }
 
@@ -203,5 +243,5 @@ export async function fuzz(input) {
   else if (mode === 1) fuzzInvalid(data);
   else if (mode === 2) fuzzTypes(data);
   else if (mode === 3) await fuzzOperations(data, profiles, inspect, expected);
-  else fuzzIncludes(data, profiles, inspect, expected);
+  else await fuzzIncludes(data, profiles, inspect, expected);
 }

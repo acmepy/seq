@@ -9,6 +9,8 @@ const cases = [
   ['unbalanced-sql', /Unexpected closing parenthesis|Unbalanced parentheses/],
   ['boolean-conversion', /oracle11: parameter order or conversion|oracle11: value serialization/],
   ['nested-operator', /unexpected predicate dialect drift/],
+  ['comparison-inversion', /predicate operators and nested conditions/],
+  ['nested-condition', /predicate operators and nested conditions|parameter order or conversion/],
   ['oracle-binds', /Oracle bind numbering/],
   ['insert-column', /sqlite: (?:insert|upsert) SQL structure/],
   ['update-parameters', /sqlite: (?:update|upsert) parameter order or conversion/],
@@ -18,7 +20,11 @@ const cases = [
   ['join-type', /composite JOIN links\/type/],
   ['join-projection', /JOIN projection/],
   ['required-composite-key', /Required include composite links/],
-  ['empty-join-filter', /Incomplete SQL clause/]
+  ['empty-join-filter', /Incomplete SQL clause/],
+  ['select-includes', /SELECT include pipeline/],
+  ['include-filter-operator', /JOIN filter semantics/],
+  ['include-parameters', /JOIN parameter order/],
+  ['junction-foreign-key', /Junction JOIN links\/type|composite JOIN links\/type/]
 ];
 
 // A healthy baseline prevents unrelated startup failures from counting as detection.
