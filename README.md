@@ -977,6 +977,8 @@ const fileAdapter = new SQLiteAdapter({ database: 'database.sqlite' });
 
 El adapter SQLite usa `better-sqlite3`, ejecuta DDL/DML real y soporta inserts masivos mediante transacciones nativas en `bulkInsert()`.
 
+Desde seq 1.6.5 se admiten `better-sqlite3 ^12.11.1` y `^13.2.0`. La suite SQLite completa se verificó con 13.2.0 (553 pruebas). Esta versión del driver utiliza Node-API e incluye sus binarios; no necesita compilarse para una ABI específica de Electron. Instala la versión compatible con tu entorno sin modificar el adapter.
+
 ### MapAdapter
 
 ```js
