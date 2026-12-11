@@ -4,6 +4,7 @@ import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DBFFile } from 'dbffile';
+import { readTable, resolveFilePath } from '../src/adapters/dbf/dbf-source.js';
 import { Seq, Model, DataTypes, DBFAdapter, BaseAdapter } from '../src/index.js';
 
 const FIXTURE_DIR = 'tests/fixtures';
@@ -18,9 +19,13 @@ const ATTRIBUTES = {
 
 const OPTIONS = { modelName: 'Cliente', tableName: 'CLIENTES', timestamps: false };
 
+function dbfConfig(directory) {
+  return { directory, encoding: 'ISO-8859-1' };
+}
+
 async function createContext() {
-  const adapter = new DBFAdapter({ directory: FIXTURE_DIR, encoding: 'ISO-8859-1' });
-  const seq = new Seq({ adapter });
+  const adapter = new DBFAdapter(dbfConfig(FIXTURE_DIR));
+  const seq = new Seq({ adapter, logging: false });
 
   class Cliente extends Model {}
   Cliente.init(ATTRIBUTES, { ...OPTIONS, seq });
@@ -36,7 +41,7 @@ describe('DBFAdapter', () => {
   });
 
   it('extends BaseAdapter', () => {
-    const adapter = new DBFAdapter({ directory: FIXTURE_DIR });
+    const adapter = new DBFAdapter(dbfConfig(FIXTURE_DIR));
     assert.ok(adapter instanceof BaseAdapter);
   });
 
@@ -45,13 +50,13 @@ describe('DBFAdapter', () => {
   });
 
   it('defaults encoding to ISO-8859-1', () => {
-    const adapter = new DBFAdapter({ directory: FIXTURE_DIR });
-    assert.equal(adapter.encoding, 'ISO-8859-1');
+    const adapter = new DBFAdapter(dbfConfig(FIXTURE_DIR));
+    assert.equal(adapter.options.encoding, 'ISO-8859-1');
   });
 
   it('accepts custom encoding', () => {
-    const adapter = new DBFAdapter({ directory: FIXTURE_DIR, encoding: 'cp850' });
-    assert.equal(adapter.encoding, 'cp850');
+    const adapter = new DBFAdapter({ ...dbfConfig(FIXTURE_DIR), encoding: 'cp850' });
+    assert.equal(adapter.options.encoding, 'cp850');
   });
 
   it('connects and authenticates', async () => {
@@ -206,8 +211,7 @@ describe('DBFAdapter', () => {
   });
 
   it('rejects table path traversal', () => {
-    const adapter = new DBFAdapter({ directory: FIXTURE_DIR });
-    assert.throws(() => adapter.resolveFilePath('../package.json'), {
+    assert.throws(() => resolveFilePath(FIXTURE_DIR, '../package.json'), {
       code: 'SEQ_DBF_INVALID_PATH'
     });
   });
@@ -236,14 +240,14 @@ async function physicalFixture(t, count = 1003) {
 
 it('readTable retains physical RECNO, deleted rows, OEM text and colliding field names across batches', async t => {
   const source = await physicalFixture(t);
-  const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850' });
-  const active = await adapter.readTable('FISICOS');
+  const config = { directory: source.directory, encoding: 'cp850' };
+  const active = await readTable(config, 'FISICOS');
   assert.equal(active.recordCount, 1003);
   assert.equal(active.records.length, 1000);
   assert.equal(active.records[0].recno, 2);
   assert.equal(active.records.at(-1).recno, 1002);
   assert.ok(active.records.every(row => !row.deleted));
-  const all = await adapter.readTable('FISICOS', { includeDeletedRecords: true });
+  const all = await readTable(config, 'FISICOS', { includeDeletedRecords: true });
   assert.equal(all.records.length, 1003);
   assert.deepEqual(all.records.filter(row => row.deleted).map(row => row.recno), [1, 502, 1003]);
   assert.deepEqual(all.records[0], { recno: 1, deleted: true,
@@ -256,7 +260,7 @@ it('readTable retains physical RECNO, deleted rows, OEM text and colliding field
 it('includeDeletedRecords applies to ORM queries while readTable can override it per call', async t => {
   const source = await physicalFixture(t, 5);
   for (const includeDeletedRecords of [false, true]) {
-    const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850', includeDeletedRecords });
+    const adapter = new DBFAdapter({ ...dbfConfig(source.directory), encoding: 'cp850', includeDeletedRecords });
     const seq = new Seq({ adapter, logging: false });
     class Fisico extends Model {}
     Fisico.init({ codigo: { type: DataTypes.STRING(6), field: 'CODIGO', primaryKey: true } },
@@ -269,20 +273,21 @@ it('includeDeletedRecords applies to ORM queries while readTable can override it
       assert.equal(Boolean(await Fisico.findByPk('000001')), includeDeletedRecords);
       const filtered = await Fisico.findAll({ order: [['codigo', 'DESC']], offset: 1, limit: 1, plain: true });
       assert.equal(filtered[0].codigo, includeDeletedRecords ? '000004' : '000002');
-      assert.equal((await adapter.readTable('FISICOS', { includeDeletedRecords: false })).records.length, 2);
+      const config = { directory: source.directory, encoding: 'cp850' };
+      assert.equal((await readTable(config, 'FISICOS', { includeDeletedRecords: false })).records.length, 2);
     } finally { await seq.close(); }
   }
 });
 
 it('readTable rejects truncated sources and invalid deletion markers', async t => {
   const source = await physicalFixture(t, 5);
-  const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850' });
+  const config = { directory: source.directory, encoding: 'cp850' };
   for (const content of [source.content.subarray(0, 20), source.content.subarray(0, source.header + source.length)]) {
     await writeFile(source.path, content);
-    await assert.rejects(adapter.readTable('FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
+    await assert.rejects(readTable(config, 'FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
   }
   const invalid = Buffer.from(source.content);
   invalid[source.header + source.length] = 0x21;
   await writeFile(source.path, invalid);
-  await assert.rejects(adapter.readTable('FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
+  await assert.rejects(readTable(config, 'FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
 });

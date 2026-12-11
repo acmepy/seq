@@ -1,6 +1,7 @@
 import { DDLAbstract } from '../abstract/DDLAbstract.js';
 import { AdapterError } from '../../core/errors/AdapterError.js';
 import { readdir, access, constants } from 'node:fs/promises';
+import { readTable, resolveFilePath } from './dbf-source.js';
 
 let DBFFile = null;
 
@@ -27,7 +28,7 @@ export class DBFDDL extends DDLAbstract {
   }
 
   async listTables() {
-    const entries = await readdir(this._adapter.directory, { withFileTypes: true });
+    const entries = await readdir(this._adapter.options.directory, { withFileTypes: true });
     return entries
       .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.dbf'))
       .map(entry => entry.name.slice(0, -4))
@@ -36,7 +37,7 @@ export class DBFDDL extends DDLAbstract {
 
   async hasTable(tableName) {
     try {
-      await access(this._adapter.resolveFilePath(tableName), constants.R_OK);
+      await access(resolveFilePath(this._adapter.options.directory, tableName), constants.R_OK);
       return true;
     } catch {
       return false;
@@ -63,7 +64,7 @@ export class DBFDDL extends DDLAbstract {
 
   introspectDefinition(definition) {
     const def = this.normalizeDefinition(definition);
-    const dbfPath = this._adapter.resolveFilePath(def.tableName);
+    const dbfPath = resolveFilePath(this._adapter.options.directory, def.tableName);
     return this._introspectFromFile(def, dbfPath);
   }
 
@@ -71,7 +72,10 @@ export class DBFDDL extends DDLAbstract {
     const DBFFileClass = await loadDBFFile();
     let dbf;
     try {
-      dbf = await DBFFileClass.open(dbfPath, { encoding: this._adapter.encoding, readMode: 'strict' });
+      dbf = await DBFFileClass.open(dbfPath, {
+        encoding: this._adapter.options.encoding,
+        readMode: 'strict'
+      });
     } catch (error) {
       throw new AdapterError(`Cannot inspect DBF table "${def.tableName}": ${error.message}`, {
         code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
@@ -141,8 +145,8 @@ export class DBFDDL extends DDLAbstract {
   async _open(tableName) {
     const DBFFileClass = await loadDBFFile();
     try {
-      return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
-        encoding: this._adapter.encoding,
+      return await DBFFileClass.open(resolveFilePath(this._adapter.options.directory, tableName), {
+        encoding: this._adapter.options.encoding,
         readMode: 'strict'
       });
     } catch (error) {

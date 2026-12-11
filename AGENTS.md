@@ -23,3 +23,7 @@ No agregar ejemplos, opciones ni comportamiento futuro/no probado.
 ## Comunicación
 
 - Respuestas cortas; detalle solo si se pide.
+
+## Contrato de adaptadores
+
+- Los adaptadores deben respetar los métodos y atributos definidos en `src/adapters/abstract/*` y no exponer API pública adicional fuera del contrato salvo excepciones documentadas.

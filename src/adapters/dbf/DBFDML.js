@@ -1,5 +1,6 @@
 import { DMLAbstract } from '../abstract/DMLAbstract.js';
 import { AdapterError } from '../../core/errors/AdapterError.js';
+import { readTable } from './dbf-source.js';
 
 const READ_ONLY_CODE = 'SEQ_DBF_READ_ONLY';
 
@@ -27,7 +28,7 @@ export class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const table = await this._adapter.readTable(tableName);
+    const table = await readTable(this._adapter.options, tableName);
     const records = table.records.map(record => record.data);
 
     let results = records;
@@ -79,7 +80,7 @@ export class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const table = await this._adapter.readTable(tableName);
+    const table = await readTable(this._adapter.options, tableName);
     const records = table.records.map(record => record.data);
 
     if (!options.where) return records.length;
