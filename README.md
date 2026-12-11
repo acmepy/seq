@@ -1,6 +1,6 @@
 # seq
 
-`seq` es un micro ORM modular para Node.js, inspirado en Sequelize y pensado para crecer por adapters. Incluye adapters en memoria (`MapAdapter`), SQLite y Oracle 11/12.
+`seq` es un micro ORM modular para Node.js, inspirado en Sequelize y pensado para crecer por adapters. Incluye adapters en memoria (`MapAdapter`), SQLite, Oracle 11/12 y lectura de archivos DBF (`DBFAdapter`).
 
 El paquete expone modelos, tipos de datos, asociaciones, operadores de consulta, hooks, sincronizacion de schema y transacciones con una API asincrona.
 
@@ -100,6 +100,7 @@ import {
   Oracle11Adapter,
   Oracle12Adapter,
   Oracle26Adapter,
+  DBFAdapter,
   DataTypes,
   Op,
   SeqError,
@@ -211,6 +212,7 @@ Defaults:
 | `BaseAdapter` | `'alter'` | `false` |
 | `SQLiteAdapter` | `'inline'` | `false` |
 | `MapAdapter` | `'none'` | `false` |
+| `DBFAdapter` | `'none'` | `false` |
 
 Defaults de naming:
 
@@ -219,6 +221,7 @@ Defaults de naming:
 | `BaseAdapter` | Sin convencion | Sin convencion | Sin prefijo | Sin transformar |
 | `SQLiteAdapter` | `snake_case` | `snake_case` | Sin prefijo | `'lower'` |
 | `MapAdapter` | `camelCase` | `camelCase` | Sin prefijo | `'lower'` |
+| `DBFAdapter` | Sin convencion | Sin convencion | Sin prefijo | Sin transformar |
 
 La prioridad de `eager` es: include individual, opcion de query, opcion del adapter, y finalmente `false`.
 
@@ -986,6 +989,33 @@ const adapter = new MapAdapter();
 ```
 
 El adapter Map guarda datos en memoria usando `Map`. Es util para pruebas, prototipos y para validar el contrato comun de adapters.
+
+### DBFAdapter
+
+```js
+import { Seq, Model, DataTypes, DBFAdapter } from 'seq';
+
+const adapter = new DBFAdapter({
+  directory: 'C:/datos/sistema',
+  encoding: 'ISO-8859-1'
+});
+```
+
+`DBFAdapter` lee archivos DBF existentes de modo **solo lectura**, sin modificarlos ni crear ni alterar estructuras. `tableName` representa el nombre del archivo sin extensión: `tableName: 'CLIENTES'` resuelve `CLIENTES.dbf` dentro de `directory`.
+
+```js
+Cliente.init({
+  codigo: { type: DataTypes.INTEGER, primaryKey: true, field: 'CODIGO' },
+  nombre: { type: DataTypes.STRING, field: 'NOMBRE' }
+}, {
+  tableName: 'CLIENTES',
+  timestamps: false
+});
+```
+
+Soporta `findAll`, `findOne`, `findByPk` y `count` con `where`, `attributes`, `order`, `limit` y `offset`. No soporta `insert`, `update`, `delete`, `bulkCreate`, `upsert`, `truncate`, `sync`, transacciones ni ejecucion de SQL manual: esas operaciones rechazan con error de capacidad (`SEQ_DBF_READ_ONLY`).
+
+La codificacion default es `ISO-8859-1`; pasar `encoding: 'cp850'` u otro nombre de `iconv-lite` para archivos en otra codificacion. Los indices externos `.cdx`, `.ntx` o `.mdx` no se abren ni se requieren; `findByPk` no usa busqueda indexada. Los archivos memo `.dbt` o `.fpt` se leen segun la variante del archivo.
 
 ### MySQLAdapter: almacenamiento JSON
 
