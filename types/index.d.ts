@@ -394,10 +394,29 @@ export interface DBFAdapterOptions extends AdapterOptions {
   directory: string;
   /** Character encoding for reading .dbf files. Defaults to 'ISO-8859-1'. */
   encoding?: string;
+  /** Include logically deleted DBF rows. Defaults to false. */
+  includeDeletedRecords?: boolean;
+}
+
+export interface DBFRecord {
+  /** Physical record number, starting at 1, before filtering. */
+  recno: number;
+  deleted: boolean;
+  data: Record<string, unknown>;
+}
+
+export interface DBFTable {
+  fields: Array<{ name: string; type: string; size: number; decimalPlaces?: number }>;
+  /** Total physical records, including deleted rows. */
+  recordCount: number;
+  languageDriver: number;
+  records: DBFRecord[];
 }
 
 export class DBFAdapter extends BaseAdapter {
   constructor(options?: DBFAdapterOptions);
+  includeDeletedRecords: boolean;
+  readTable(tableName: string, options?: { includeDeletedRecords?: boolean }): Promise<DBFTable>;
 }
 
 export const DataTypes: Record<string, any>;

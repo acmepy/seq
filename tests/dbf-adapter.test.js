@@ -1,5 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DBFFile } from 'dbffile';
 import { Seq, Model, DataTypes, DBFAdapter, BaseAdapter } from '../src/index.js';
 
 const FIXTURE_DIR = 'tests/fixtures';
@@ -207,4 +211,78 @@ describe('DBFAdapter', () => {
       code: 'SEQ_DBF_INVALID_PATH'
     });
   });
+});
+
+async function physicalFixture(t, count = 1003) {
+  const directory = await mkdtemp(join(tmpdir(), 'seq-dbf-physical-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'FISICOS.dbf');
+  const dbf = await DBFFile.create(path, [
+    { name: 'CODIGO', type: 'C', size: 6 },
+    { name: 'NOMBRE', type: 'C', size: 30 },
+    { name: 'RECNO', type: 'C', size: 6 },
+    { name: 'DELETED', type: 'L', size: 1 }
+  ], { encoding: 'cp850' });
+  await dbf.appendRecords(Array.from({ length: count }, (_, index) => ({
+    CODIGO: String(index + 1).padStart(6, '0'), NOMBRE: 'Empresa Ñ á', RECNO: 'dato', DELETED: false
+  })));
+  const content = await readFile(path);
+  const header = content.readUInt16LE(8);
+  const length = content.readUInt16LE(10);
+  for (const index of [0, Math.floor(count / 2), count - 1]) content[header + index * length] = 0x2a;
+  await writeFile(path, content);
+  return { directory, path, content, header, length };
+}
+
+it('readTable retains physical RECNO, deleted rows, OEM text and colliding field names across batches', async t => {
+  const source = await physicalFixture(t);
+  const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850' });
+  const active = await adapter.readTable('FISICOS');
+  assert.equal(active.recordCount, 1003);
+  assert.equal(active.records.length, 1000);
+  assert.equal(active.records[0].recno, 2);
+  assert.equal(active.records.at(-1).recno, 1002);
+  assert.ok(active.records.every(row => !row.deleted));
+  const all = await adapter.readTable('FISICOS', { includeDeletedRecords: true });
+  assert.equal(all.records.length, 1003);
+  assert.deepEqual(all.records.filter(row => row.deleted).map(row => row.recno), [1, 502, 1003]);
+  assert.deepEqual(all.records[0], { recno: 1, deleted: true,
+    data: { CODIGO: '000001', NOMBRE: 'Empresa Ñ á', RECNO: 'dato', DELETED: false } });
+  assert.equal(all.languageDriver, source.content[29]);
+  assert.equal(all.fields.length, 4);
+  assert.deepEqual(await readFile(source.path), source.content);
+});
+
+it('includeDeletedRecords applies to ORM queries while readTable can override it per call', async t => {
+  const source = await physicalFixture(t, 5);
+  for (const includeDeletedRecords of [false, true]) {
+    const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850', includeDeletedRecords });
+    const seq = new Seq({ adapter, logging: false });
+    class Fisico extends Model {}
+    Fisico.init({ codigo: { type: DataTypes.STRING(6), field: 'CODIGO', primaryKey: true } },
+      { seq, tableName: 'FISICOS', timestamps: false, tenant: false });
+    seq.registerModel(Fisico);
+    try {
+      await seq.init();
+      assert.equal(await Fisico.count(), includeDeletedRecords ? 5 : 2);
+      assert.equal((await Fisico.findAll()).length, includeDeletedRecords ? 5 : 2);
+      assert.equal(Boolean(await Fisico.findByPk('000001')), includeDeletedRecords);
+      const filtered = await Fisico.findAll({ order: [['codigo', 'DESC']], offset: 1, limit: 1, plain: true });
+      assert.equal(filtered[0].codigo, includeDeletedRecords ? '000004' : '000002');
+      assert.equal((await adapter.readTable('FISICOS', { includeDeletedRecords: false })).records.length, 2);
+    } finally { await seq.close(); }
+  }
+});
+
+it('readTable rejects truncated sources and invalid deletion markers', async t => {
+  const source = await physicalFixture(t, 5);
+  const adapter = new DBFAdapter({ directory: source.directory, encoding: 'cp850' });
+  for (const content of [source.content.subarray(0, 20), source.content.subarray(0, source.header + source.length)]) {
+    await writeFile(source.path, content);
+    await assert.rejects(adapter.readTable('FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
+  }
+  const invalid = Buffer.from(source.content);
+  invalid[source.header + source.length] = 0x21;
+  await writeFile(source.path, invalid);
+  await assert.rejects(adapter.readTable('FISICOS'), { code: 'SEQ_DBF_INVALID_FILE' });
 });

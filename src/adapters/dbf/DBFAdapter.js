@@ -1,6 +1,6 @@
 import { BaseAdapter } from '../BaseAdapter.js';
 import { AdapterError } from '../../core/errors/AdapterError.js';
-import { access, constants } from 'node:fs/promises';
+import { access, constants, readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { DBFDDL } from './DBFDDL.js';
 import { DBFDML } from './DBFDML.js';
@@ -8,11 +8,13 @@ import { DBFDCL } from './DBFDCL.js';
 import { DBFTCL } from './DBFTCL.js';
 
 let DBFFile = null;
+let DELETED;
 
 async function loadDBFFile() {
   if (!DBFFile) {
     const module = await import('dbffile');
     DBFFile = module.DBFFile;
+    DELETED = module.DELETED;
   }
   return DBFFile;
 }
@@ -35,6 +37,7 @@ export class DBFAdapter extends BaseAdapter {
     super({ fkStrategy: 'none', ...options });
     this.directory = resolve(options.directory);
     this.encoding = options.encoding ?? 'ISO-8859-1';
+    this.includeDeletedRecords = options.includeDeletedRecords ?? false;
     this.ddl = new DBFDDL(this);
     this.dml = new DBFDML(this);
     this.dcl = new DBFDCL(this);
@@ -75,6 +78,50 @@ export class DBFAdapter extends BaseAdapter {
   async inspectDatabase() {
     const tables = await this.ddl.listTables();
     return { tables };
+  }
+
+  /** Read a DBF snapshot with physical record numbers and deletion flags. */
+  async readTable(tableName, { includeDeletedRecords = this.includeDeletedRecords } = {}) {
+    const path = this.resolveFilePath(tableName);
+    const content = await readFile(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
+        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND', details: { table: tableName, cause: error.message }
+      });
+    });
+    const invalid = message => new AdapterError(message, {
+      code: 'SEQ_DBF_INVALID_FILE', details: { table: tableName, path }
+    });
+    if (content.length < 32) throw invalid('Incomplete DBF header.');
+    const recordCount = content.readUInt32LE(4);
+    const headerLength = content.readUInt16LE(8);
+    const recordLength = content.readUInt16LE(10);
+    if (headerLength < 33 || recordLength < 1 || headerLength + recordCount * recordLength > content.length) {
+      throw invalid('DBF is truncated or declares invalid record lengths.');
+    }
+    const DBFFileClass = await loadDBFFile();
+    // Read every physical row so filtering deleted rows never renumbers RECNO.
+    const dbf = await DBFFileClass.open(path, {
+      encoding: this.encoding, readMode: 'strict', includeDeletedRecords: true
+    });
+    const records = [];
+    let recno = 0;
+    for await (const row of dbf) {
+      const marker = content[headerLength + recno * recordLength];
+      recno++;
+      const deleted = row[DELETED] === true;
+      if (![0x20, 0x2a].includes(marker) || deleted !== (marker === 0x2a)) {
+        throw invalid(`Invalid deletion marker or inconsistent physical position at RECNO ${recno}.`);
+      }
+      if (includeDeletedRecords || !deleted) {
+        records.push({ recno, deleted, data: Object.fromEntries(Object.entries(row)) });
+      }
+    }
+    if (recno !== recordCount) throw invalid('Could not read every physical DBF record.');
+    if (!content.equals(await readFile(path))) {
+      throw new AdapterError('DBF changed during reading.', { code: 'SEQ_DBF_SOURCE_CHANGED', details: { table: tableName, path } });
+    }
+    return { fields: dbf.fields.map(field => ({ ...field })), recordCount, languageDriver: content[29], records };
   }
 
   mapDataType(dataType) {

@@ -1017,6 +1017,12 @@ Soporta `findAll`, `findOne`, `findByPk` y `count` con `where`, `attributes`, `o
 
 La codificacion default es `ISO-8859-1`; pasar `encoding: 'cp850'` u otro nombre de `iconv-lite` para archivos en otra codificacion. Los indices externos `.cdx`, `.ntx` o `.mdx` no se abren ni se requieren; `findByPk` no usa busqueda indexada. Los archivos memo `.dbt` o `.fpt` se leen segun la variante del archivo.
 
+Las bajas logicas se excluyen por defecto. `new DBFAdapter({ directory, encoding: 'cp850', includeDeletedRecords: true })` las incluye tambien en las consultas de los modelos y en `count`.
+
+Para importadores que necesitan procedencia fisica, `await adapter.readTable('EMPRESAS', { includeDeletedRecords: true })` devuelve `{ fields, recordCount, languageDriver, records }`. Cada elemento de `records` tiene `{ recno, deleted, data }`: `recno` es la posicion fisica desde 1, `deleted` indica la marca de baja y `data` contiene los campos originales decodificados. Estos metadatos quedan separados de los campos del archivo, incluso si existen campos llamados `RECNO` o `DELETED`. `recordCount` incluye todas las filas fisicas; si se omiten las bajas, los RECNO conservan sus saltos. La opcion de la llamada reemplaza el valor del constructor solo para esa lectura.
+
+`readTable` no requiere definir modelos ni llamar a `sync`. Valida longitudes, cantidad fisica y marcas de borrado; rechaza archivos truncados o inconsistentes con `SEQ_DBF_INVALID_FILE` y cambios de la fuente durante la lectura con `SEQ_DBF_SOURCE_CHANGED`. El acceso sigue siendo de solo lectura. Los metadatos fisicos se obtienen mediante `readTable`; las consultas ORM conservan su resultado de atributos del modelo, con los filtros, orden y paginacion habituales.
+
 ### MySQLAdapter: almacenamiento JSON
 
 Al crear o agregar columnas `JSON`, `OBJECT` o `ARRAY`, el adaptador consulta la version del servidor y utiliza `JSON` si esta disponible, o `LONGTEXT` en versiones anteriores. La serializacion y lectura conservan los objetos y arrays del modelo. El almacenamiento `LONGTEXT` no agrega validacion JSON del motor ni funciones JSON a servidores que no las soportan.

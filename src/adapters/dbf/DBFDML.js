@@ -1,16 +1,6 @@
 import { DMLAbstract } from '../abstract/DMLAbstract.js';
 import { AdapterError } from '../../core/errors/AdapterError.js';
 
-let DBFFile = null;
-
-async function loadDBFFile() {
-  if (!DBFFile) {
-    const module = await import('dbffile');
-    DBFFile = module.DBFFile;
-  }
-  return DBFFile;
-}
-
 const READ_ONLY_CODE = 'SEQ_DBF_READ_ONLY';
 
 function rejectWrite(operation) {
@@ -37,8 +27,8 @@ export class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const dbf = await this._open(tableName);
-    const records = await this._readAllRecords(dbf);
+    const table = await this._adapter.readTable(tableName);
+    const records = table.records.map(record => record.data);
 
     let results = records;
 
@@ -89,8 +79,8 @@ export class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const dbf = await this._open(tableName);
-    const records = await this._readAllRecords(dbf);
+    const table = await this._adapter.readTable(tableName);
+    const records = table.records.map(record => record.data);
 
     if (!options.where) return records.length;
 
@@ -148,32 +138,6 @@ export class DBFDML extends DMLAbstract {
 
   async selectAssociationJunctionRows() {
     rejectWrite('selectAssociationJunctionRows');
-  }
-
-  async _open(tableName) {
-    const DBFFileClass = await loadDBFFile();
-    try {
-      return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
-        encoding: this._adapter.encoding,
-        readMode: 'strict',
-        includeDeletedRecords: false
-      });
-    } catch (error) {
-      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
-        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
-        details: { table: tableName, cause: error.message }
-      });
-    }
-  }
-
-  async _readAllRecords(dbf) {
-    const records = [];
-    const batchSize = 1000;
-    let batch;
-    while ((batch = await dbf.readRecords(batchSize)).length > 0) {
-      records.push(...batch);
-    }
-    return records;
   }
 
   _sortRecords(records, colOrder) {

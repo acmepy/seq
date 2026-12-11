@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import { readdir, access, constants } from 'node:fs/promises';
+import { readdir, access, constants, readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { createHash } from 'crypto';
 import util from 'node:util';
@@ -6053,14 +6053,14 @@ class MapAdapter extends BaseAdapter {
   }
 }
 
-let DBFFile$2 = null;
+let DBFFile$1 = null;
 
-async function loadDBFFile$2() {
-  if (!DBFFile$2) {
+async function loadDBFFile$1() {
+  if (!DBFFile$1) {
     const module = await import('dbffile');
-    DBFFile$2 = module.DBFFile;
+    DBFFile$1 = module.DBFFile;
   }
-  return DBFFile$2;
+  return DBFFile$1;
 }
 
 const READ_ONLY_CODE$2 = 'SEQ_DBF_READ_ONLY';
@@ -6119,7 +6119,7 @@ class DBFDDL extends DDLAbstract {
   }
 
   async _introspectFromFile(def, dbfPath) {
-    const DBFFileClass = await loadDBFFile$2();
+    const DBFFileClass = await loadDBFFile$1();
     let dbf;
     try {
       dbf = await DBFFileClass.open(dbfPath, { encoding: this._adapter.encoding, readMode: 'strict' });
@@ -6190,7 +6190,7 @@ class DBFDDL extends DDLAbstract {
   }
 
   async _open(tableName) {
-    const DBFFileClass = await loadDBFFile$2();
+    const DBFFileClass = await loadDBFFile$1();
     try {
       return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
         encoding: this._adapter.encoding,
@@ -6203,16 +6203,6 @@ class DBFDDL extends DDLAbstract {
       });
     }
   }
-}
-
-let DBFFile$1 = null;
-
-async function loadDBFFile$1() {
-  if (!DBFFile$1) {
-    const module = await import('dbffile');
-    DBFFile$1 = module.DBFFile;
-  }
-  return DBFFile$1;
 }
 
 const READ_ONLY_CODE$1 = 'SEQ_DBF_READ_ONLY';
@@ -6241,8 +6231,8 @@ class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const dbf = await this._open(tableName);
-    const records = await this._readAllRecords(dbf);
+    const table = await this._adapter.readTable(tableName);
+    const records = table.records.map(record => record.data);
 
     let results = records;
 
@@ -6293,8 +6283,8 @@ class DBFDML extends DMLAbstract {
     const { schema } = this._schema(model);
     const tableName = model.tableName;
 
-    const dbf = await this._open(tableName);
-    const records = await this._readAllRecords(dbf);
+    const table = await this._adapter.readTable(tableName);
+    const records = table.records.map(record => record.data);
 
     if (!options.where) return records.length;
 
@@ -6354,32 +6344,6 @@ class DBFDML extends DMLAbstract {
     rejectWrite$1('selectAssociationJunctionRows');
   }
 
-  async _open(tableName) {
-    const DBFFileClass = await loadDBFFile$1();
-    try {
-      return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
-        encoding: this._adapter.encoding,
-        readMode: 'strict',
-        includeDeletedRecords: false
-      });
-    } catch (error) {
-      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
-        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
-        details: { table: tableName, cause: error.message }
-      });
-    }
-  }
-
-  async _readAllRecords(dbf) {
-    const records = [];
-    const batchSize = 1000;
-    let batch;
-    while ((batch = await dbf.readRecords(batchSize)).length > 0) {
-      records.push(...batch);
-    }
-    return records;
-  }
-
   _sortRecords(records, colOrder) {
     return [...records].sort((a, b) => {
       for (const [field, direction] of colOrder) {
@@ -6431,11 +6395,13 @@ class DBFTCL extends TCLAbstract {
 }
 
 let DBFFile = null;
+let DELETED;
 
 async function loadDBFFile() {
   if (!DBFFile) {
     const module = await import('dbffile');
     DBFFile = module.DBFFile;
+    DELETED = module.DELETED;
   }
   return DBFFile;
 }
@@ -6458,6 +6424,7 @@ class DBFAdapter extends BaseAdapter {
     super({ fkStrategy: 'none', ...options });
     this.directory = resolve(options.directory);
     this.encoding = options.encoding ?? 'ISO-8859-1';
+    this.includeDeletedRecords = options.includeDeletedRecords ?? false;
     this.ddl = new DBFDDL(this);
     this.dml = new DBFDML(this);
     this.dcl = new DBFDCL(this);
@@ -6498,6 +6465,50 @@ class DBFAdapter extends BaseAdapter {
   async inspectDatabase() {
     const tables = await this.ddl.listTables();
     return { tables };
+  }
+
+  /** Read a DBF snapshot with physical record numbers and deletion flags. */
+  async readTable(tableName, { includeDeletedRecords = this.includeDeletedRecords } = {}) {
+    const path = this.resolveFilePath(tableName);
+    const content = await readFile(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
+        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND', details: { table: tableName, cause: error.message }
+      });
+    });
+    const invalid = message => new AdapterError(message, {
+      code: 'SEQ_DBF_INVALID_FILE', details: { table: tableName, path }
+    });
+    if (content.length < 32) throw invalid('Incomplete DBF header.');
+    const recordCount = content.readUInt32LE(4);
+    const headerLength = content.readUInt16LE(8);
+    const recordLength = content.readUInt16LE(10);
+    if (headerLength < 33 || recordLength < 1 || headerLength + recordCount * recordLength > content.length) {
+      throw invalid('DBF is truncated or declares invalid record lengths.');
+    }
+    const DBFFileClass = await loadDBFFile();
+    // Read every physical row so filtering deleted rows never renumbers RECNO.
+    const dbf = await DBFFileClass.open(path, {
+      encoding: this.encoding, readMode: 'strict', includeDeletedRecords: true
+    });
+    const records = [];
+    let recno = 0;
+    for await (const row of dbf) {
+      const marker = content[headerLength + recno * recordLength];
+      recno++;
+      const deleted = row[DELETED] === true;
+      if (![0x20, 0x2a].includes(marker) || deleted !== (marker === 0x2a)) {
+        throw invalid(`Invalid deletion marker or inconsistent physical position at RECNO ${recno}.`);
+      }
+      if (includeDeletedRecords || !deleted) {
+        records.push({ recno, deleted, data: Object.fromEntries(Object.entries(row)) });
+      }
+    }
+    if (recno !== recordCount) throw invalid('Could not read every physical DBF record.');
+    if (!content.equals(await readFile(path))) {
+      throw new AdapterError('DBF changed during reading.', { code: 'SEQ_DBF_SOURCE_CHANGED', details: { table: tableName, path } });
+    }
+    return { fields: dbf.fields.map(field => ({ ...field })), recordCount, languageDriver: content[29], records };
   }
 
   mapDataType(dataType) {
