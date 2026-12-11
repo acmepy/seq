@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import { readdir, access, constants } from 'node:fs/promises';
+import { resolve, sep } from 'node:path';
 import { createHash } from 'crypto';
 import util from 'node:util';
 
@@ -5109,16 +5111,28 @@ class DMLAbstract extends BaseAbstract {
   _matchWhere(record, where) {
     for (const [key, value] of this._whereEntries(where)) {
       if (key === Op.and) {
-        if (!value.every(item => this._matchWhere(record, item))) return false;
+        const children = value.filter(hasEffectiveWhere);
+        if (!children.every(item => this._matchWhere(record, item))) return false;
         continue;
       }
       if (key === Op.or) {
-        if (!value.some(item => this._matchWhere(record, item))) return false;
+        const children = value.filter(hasEffectiveWhere);
+        if (children.length && !children.some(item => this._matchWhere(record, item))) return false;
         continue;
       }
 
-      const { op, value: opValue } = resolveWhereValue(value);
-      const recordValue = record[key];
+      const { op, value: rawValue } = resolveWhereValue(value);
+      const comparable = item => item instanceof Date ? item.getTime() : item;
+      const opValue = Array.isArray(rawValue) ? rawValue.map(comparable) : comparable(rawValue);
+      const recordValue = comparable(record[key]);
+      // SQL emits IS [NOT] NULL only for explicit eq/ne null predicates.
+      if ((op === Op.eq || op === Op.ne) && opValue === null) {
+        if ((recordValue == null) !== (op === Op.eq)) return false;
+        continue;
+      }
+      // Ordinary comparisons with NULL are UNKNOWN, so they cannot match WHERE.
+      if ([Op.eq, Op.ne, Op.gt, Op.gte, Op.lt, Op.lte].includes(op)
+        && (recordValue == null || opValue == null)) return false;
       switch (op) {
         case Op.eq:
           if (recordValue !== opValue) return false;
@@ -6036,6 +6050,501 @@ class MapAdapter extends BaseAdapter {
    */
   cloneRecord(record) {
     return clone(record);
+  }
+}
+
+let DBFFile$2 = null;
+
+async function loadDBFFile$2() {
+  if (!DBFFile$2) {
+    const module = await import('dbffile');
+    DBFFile$2 = module.DBFFile;
+  }
+  return DBFFile$2;
+}
+
+const READ_ONLY_CODE$2 = 'SEQ_DBF_READ_ONLY';
+
+function rejectWrite$2(operation) {
+  throw new AdapterError(`DBF is read-only: ${operation} is not supported`, {
+    code: READ_ONLY_CODE$2,
+    details: { capability: 'write', operation }
+  });
+}
+
+class DBFDDL extends DDLAbstract {
+  constructor(adapter) {
+    super(adapter);
+  }
+
+  async listTables() {
+    const entries = await readdir(this._adapter.directory, { withFileTypes: true });
+    return entries
+      .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.dbf'))
+      .map(entry => entry.name.slice(0, -4))
+      .sort();
+  }
+
+  async hasTable(tableName) {
+    try {
+      await access(this._adapter.resolveFilePath(tableName), constants.R_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async describeTable(tableName) {
+    const dbf = await this._open(tableName);
+    const columns = {};
+    for (const field of dbf.fields) {
+      columns[field.name] = {
+        name: field.name,
+        type: field.type,
+        size: field.size,
+        decimalPlaces: field.decimalPlaces,
+        allowNull: true,
+        primaryKey: false,
+        autoIncrement: false,
+        field: field.name
+      };
+    }
+    return { tableName, columns };
+  }
+
+  introspectDefinition(definition) {
+    const def = this.normalizeDefinition(definition);
+    const dbfPath = this._adapter.resolveFilePath(def.tableName);
+    return this._introspectFromFile(def, dbfPath);
+  }
+
+  async _introspectFromFile(def, dbfPath) {
+    const DBFFileClass = await loadDBFFile$2();
+    let dbf;
+    try {
+      dbf = await DBFFileClass.open(dbfPath, { encoding: this._adapter.encoding, readMode: 'strict' });
+    } catch (error) {
+      throw new AdapterError(`Cannot inspect DBF table "${def.tableName}": ${error.message}`, {
+        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
+        details: { table: def.tableName, path: dbfPath, cause: error.message }
+      });
+    }
+
+    const fieldsByName = new Map(dbf.fields.map(f => [f.name.toUpperCase(), f]));
+    const columns = {};
+    const attrToColumn = {};
+    const columnToAttr = {};
+
+    for (const [attrName, colDef] of Object.entries(def.columns)) {
+      const fieldName = colDef.field || attrName;
+      const field = fieldsByName.get(String(fieldName).toUpperCase()) || dbf.fields.find(f => f.name === fieldName);
+      if (!field) continue;
+
+      columns[attrName] = { ...colDef, field: field.name, dbType: field.type };
+      attrToColumn[attrName] = field.name;
+      columnToAttr[field.name] = attrName;
+    }
+
+    return {
+      ...def,
+      columns,
+      attrToColumn,
+      columnToAttr,
+      uniqueConstraints: [],
+      indexes: [],
+      foreignKeys: [],
+      primaryKey: def.primaryKey ? attrToColumn[def.primaryKey] || null : null,
+      primaryKeys: (def.primaryKeys || []).map(attr => attrToColumn[attr] || attr).filter(Boolean),
+      primaryKeyAttribute: def.primaryKeyAttribute ? attrToColumn[def.primaryKeyAttribute] || null : null,
+      autoIncrement: null,
+      autoIncrementAttribute: null
+    };
+  }
+
+  async createTableStructure() {
+    rejectWrite$2('createTableStructure');
+  }
+
+  async dropTable() {
+    rejectWrite$2('dropTable');
+  }
+
+  async truncateTable() {
+    rejectWrite$2('truncateTable');
+  }
+
+  async addColumns() {
+    rejectWrite$2('addColumns');
+  }
+
+  async addUniqueConstraint() {
+    rejectWrite$2('addUniqueConstraint');
+  }
+
+  async addIndex() {
+    rejectWrite$2('addIndex');
+  }
+
+  async addForeignKey() {
+    rejectWrite$2('addForeignKey');
+  }
+
+  async _open(tableName) {
+    const DBFFileClass = await loadDBFFile$2();
+    try {
+      return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
+        encoding: this._adapter.encoding,
+        readMode: 'strict'
+      });
+    } catch (error) {
+      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
+        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
+        details: { table: tableName, cause: error.message }
+      });
+    }
+  }
+}
+
+let DBFFile$1 = null;
+
+async function loadDBFFile$1() {
+  if (!DBFFile$1) {
+    const module = await import('dbffile');
+    DBFFile$1 = module.DBFFile;
+  }
+  return DBFFile$1;
+}
+
+const READ_ONLY_CODE$1 = 'SEQ_DBF_READ_ONLY';
+
+function rejectWrite$1(operation) {
+  throw new AdapterError(`DBF is read-only: ${operation} is not supported`, {
+    code: READ_ONLY_CODE$1,
+    details: { capability: 'write', operation }
+  });
+}
+
+function rejectSql(operation) {
+  throw new AdapterError(`DBF is read-only and does not execute SQL: ${operation} is not supported`, {
+    code: READ_ONLY_CODE$1,
+    details: { capability: 'write', operation }
+  });
+}
+
+class DBFDML extends DMLAbstract {
+  constructor(adapter) {
+    super(adapter);
+  }
+
+  async selectAll(model, options = {}) {
+    this._assertTransaction(options);
+    const { schema } = this._schema(model);
+    const tableName = model.tableName;
+
+    const dbf = await this._open(tableName);
+    const records = await this._readAllRecords(dbf);
+
+    let results = records;
+
+    if (options.where) {
+      const colWhere = this._translateWhere(options.where, schema);
+      results = results.filter(record => this._matchWhere(record, colWhere));
+    }
+
+    if (options.order) {
+      const colOrder = options.order.map(([attr, dir]) => {
+        const col = schema.attrToColumn?.[attr] || attr;
+        return [col, dir];
+      });
+      results = this._sortRecords(results, colOrder);
+    }
+
+    const offset = options.offset || 0;
+    const limit = options.limit;
+    if (offset > 0) results = results.slice(offset);
+    if (limit !== undefined) results = results.slice(0, limit);
+
+    if (Array.isArray(options.attributes) && options.attributes.length > 0) {
+      const selectedColumns = new Set(
+        options.attributes
+          .filter(attr => !schema.virtualAttributes?.includes(attr))
+          .map(attr => schema.attrToColumn?.[attr] || attr)
+      );
+      results = results.map(record => {
+        const projected = {};
+        for (const col of selectedColumns) {
+          if (Object.prototype.hasOwnProperty.call(record, col)) projected[col] = record[col];
+        }
+        return projected;
+      });
+    }
+
+    return results.map(record => {
+      const attrRecord = this._toAttrNames(record, schema);
+      return new model(attrRecord, {
+        _isNew: false,
+        _partial: Array.isArray(options.attributes) && options.attributes.length > 0
+      });
+    });
+  }
+
+  async count(model, options = {}) {
+    this._assertTransaction(options);
+    const { schema } = this._schema(model);
+    const tableName = model.tableName;
+
+    const dbf = await this._open(tableName);
+    const records = await this._readAllRecords(dbf);
+
+    if (!options.where) return records.length;
+
+    const colWhere = this._translateWhere(options.where, schema);
+    let count = 0;
+    for (const record of records) {
+      if (this._matchWhere(record, colWhere)) count++;
+    }
+    return count;
+  }
+
+  async selectOne(model, options = {}) {
+    return super.selectOne(model, { ...options, limit: 1, offset: 0 });
+  }
+
+  async insert() {
+    rejectWrite$1('insert');
+  }
+
+  async bulkInsert() {
+    rejectWrite$1('bulkInsert');
+  }
+
+  async update() {
+    rejectWrite$1('update');
+  }
+
+  async delete() {
+    rejectWrite$1('delete');
+  }
+
+  async upsert() {
+    rejectWrite$1('upsert');
+  }
+
+  async truncate() {
+    rejectWrite$1('truncate');
+  }
+
+  async executeQueryAll() {
+    rejectSql('executeQueryAll');
+  }
+
+  async executeGet() {
+    rejectSql('executeGet');
+  }
+
+  async execute() {
+    rejectSql('execute');
+  }
+
+  _mapRows() {
+    rejectSql('_mapRows');
+  }
+
+  async selectAssociationJunctionRows() {
+    rejectWrite$1('selectAssociationJunctionRows');
+  }
+
+  async _open(tableName) {
+    const DBFFileClass = await loadDBFFile$1();
+    try {
+      return await DBFFileClass.open(this._adapter.resolveFilePath(tableName), {
+        encoding: this._adapter.encoding,
+        readMode: 'strict',
+        includeDeletedRecords: false
+      });
+    } catch (error) {
+      throw new AdapterError(`Cannot open DBF table "${tableName}": ${error.message}`, {
+        code: 'SEQ_ADAPTER_TABLE_NOT_FOUND',
+        details: { table: tableName, cause: error.message }
+      });
+    }
+  }
+
+  async _readAllRecords(dbf) {
+    const records = [];
+    const batchSize = 1000;
+    let batch;
+    while ((batch = await dbf.readRecords(batchSize)).length > 0) {
+      records.push(...batch);
+    }
+    return records;
+  }
+
+  _sortRecords(records, colOrder) {
+    return [...records].sort((a, b) => {
+      for (const [field, direction] of colOrder) {
+        const dir = (direction || 'ASC').toUpperCase();
+        const aVal = a[field];
+        const bVal = b[field];
+        if (aVal === bVal) continue;
+        if (aVal === null || aVal === undefined) return dir === 'ASC' ? -1 : 1;
+        if (bVal === null || bVal === undefined) return dir === 'ASC' ? 1 : -1;
+        const cmp = aVal < bVal ? -1 : 1;
+        return dir === 'ASC' ? cmp : -cmp;
+      }
+      return 0;
+    });
+  }
+}
+
+class DBFDCL extends DCLAbstract {
+  constructor(adapter) {
+    super(adapter);
+  }
+}
+
+const READ_ONLY_CODE = 'SEQ_DBF_READ_ONLY';
+
+function rejectWrite(operation) {
+  throw new AdapterError(`DBF is read-only: ${operation} is not supported`, {
+    code: READ_ONLY_CODE,
+    details: { capability: 'write', operation }
+  });
+}
+
+class DBFTCL extends TCLAbstract {
+  constructor(adapter) {
+    super(adapter);
+  }
+
+  async begin() {
+    rejectWrite('begin');
+  }
+
+  async commit() {
+    rejectWrite('commit');
+  }
+
+  async rollback() {
+    rejectWrite('rollback');
+  }
+}
+
+let DBFFile = null;
+
+async function loadDBFFile() {
+  if (!DBFFile) {
+    const module = await import('dbffile');
+    DBFFile = module.DBFFile;
+  }
+  return DBFFile;
+}
+
+class DBFAdapter extends BaseAdapter {
+  static defaultNaming = {
+    tables: undefined,
+    columns: undefined,
+    prefix: undefined,
+    caseStyle: undefined,
+    maxLength: 50
+  };
+
+  constructor(options = {}) {
+    if (!options.directory) {
+      throw new AdapterError('DBFAdapter requires a "directory" option', {
+        code: 'SEQ_DBF_MISSING_DIRECTORY'
+      });
+    }
+    super({ fkStrategy: 'none', ...options });
+    this.directory = resolve(options.directory);
+    this.encoding = options.encoding ?? 'ISO-8859-1';
+    this.ddl = new DBFDDL(this);
+    this.dml = new DBFDML(this);
+    this.dcl = new DBFDCL(this);
+    this.tcl = new DBFTCL(this);
+  }
+
+  async connect() {
+    try {
+      await access(this.directory, constants.R_OK);
+    } catch (error) {
+      throw new AdapterError(`DBF directory not accessible: ${this.directory}`, {
+        code: 'SEQ_DBF_DIRECTORY_NOT_FOUND',
+        details: { directory: this.directory, cause: error.message }
+      });
+    }
+    await loadDBFFile();
+    this._log('info', { type: 'connection', operation: 'connect', message: 'conectado', directory: this.directory });
+  }
+
+  async authenticate() {
+    await this.connect();
+    return true;
+  }
+
+  async validateDependencies() {
+    await loadDBFFile();
+    return true;
+  }
+
+  async initialize() {
+    await this.connect();
+  }
+
+  async close() {
+    this._log('info', { type: 'connection', operation: 'disconnect', message: 'desconectado', directory: this.directory });
+  }
+
+  async inspectDatabase() {
+    const tables = await this.ddl.listTables();
+    return { tables };
+  }
+
+  mapDataType(dataType) {
+    return dataType?.toString?.() || String(dataType);
+  }
+
+  cloneRecord(record) {
+    return { ...record };
+  }
+
+  /**
+   * Normalizes a model tableName to the DBF file stem.
+   * Accepts 'CLIENTES' or 'CLIENTES.dbf' -> returns 'CLIENTES'.
+   * @param {import('../../core/Model.js').Model} modelClass
+   * @returns {string}
+   */
+  resolveTableName(modelClass) {
+    if (modelClass.tableName != null) {
+      let name = String(modelClass.tableName);
+      if (name.toLowerCase().endsWith('.dbf')) {
+        name = name.slice(0, -4);
+      }
+      return name;
+    }
+    return super.resolveTableName(modelClass);
+  }
+
+  /**
+   * Resolves the physical .dbf file path for a logical table name.
+   * Ensures the resolved path stays inside the configured directory.
+   * @param {string} tableName - Logical table name (stem, without extension)
+   * @returns {string}
+   */
+  resolveFilePath(tableName) {
+    if (typeof tableName !== 'string' || tableName.length === 0) {
+      throw new AdapterError('Table name must be a non-empty string', { code: 'SEQ_DBF_INVALID_TABLE_NAME' });
+    }
+    const base = resolve(this.directory);
+    const target = resolve(base, `${tableName}.dbf`);
+    const relative = target.slice(base.length);
+    if (relative.startsWith(`${sep}..`) || relative.startsWith('..') || target !== base + relative) {
+      throw new AdapterError(`Table path escapes the configured directory: ${tableName}`, {
+        code: 'SEQ_DBF_INVALID_PATH',
+        details: { directory: base, table: tableName }
+      });
+    }
+    return target;
   }
 }
 
@@ -8076,5 +8585,5 @@ class Oracle26Adapter extends Oracle11Adapter {
   }
 }
 
-export { AdapterError, Association, BaseAdapter, ConfigurationError, DataTypes, ErrorAbstract, MapAdapter, Model, ModelError, ModelRegistry, MySQLAdapter, MySQLError, Op, Oracle11Adapter, Oracle11Error, Oracle12Adapter, Oracle26Adapter, SQLiteAdapter, SQLiteError, Seq, SeqError, TenantError, ValidationError };
+export { AdapterError, Association, BaseAdapter, ConfigurationError, DBFAdapter, DataTypes, ErrorAbstract, MapAdapter, Model, ModelError, ModelRegistry, MySQLAdapter, MySQLError, Op, Oracle11Adapter, Oracle11Error, Oracle12Adapter, Oracle26Adapter, SQLiteAdapter, SQLiteError, Seq, SeqError, TenantError, ValidationError };
 //# sourceMappingURL=seq.js.map

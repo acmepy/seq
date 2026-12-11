@@ -1,6 +1,6 @@
 {
   "name": "seq",
-  "version": "1.6.6",
+  "version": "1.7.0",
   "description": "seq es un micro orm, modular, flexible y de facil integracion",
   "type": "module",
   "main": "dist/seq.js",
@@ -25,6 +25,7 @@
     "test:oracle11": "node --test tests/integration/oracle11-suite.test.js",
     "test:oracle12": "node --test tests/integration/oracle12-suite.test.js",
     "test:oracle26": "node --test tests/integration/oracle26-suite.test.js",
+    "test:dbf": "node --test tests/dbf-adapter.test.js",
     "test:coverage": "node --test --experimental-test-coverage tests/*.test.js",
     "test:watch": "node --test --watch tests/*.test.js",
     "lint": "eslint src tests examples fuzz scripts/run-fuzz.js scripts/verify-fuzz.js",
@@ -59,6 +60,7 @@
   ],
   "peerDependencies": {
     "better-sqlite3": "^12.11.1 || ^13.2.0",
+    "dbffile": "^1.14.1",
     "mysql2": "^3.14.0",
     "oracledb": "^5.5.0 || ^26.0.0"
   },
@@ -76,6 +78,7 @@
   "devDependencies": {
     "@jazzer.js/core": "^4.0.0",
     "better-sqlite3": "^13.2.0",
+    "dbffile": "^1.14.1",
     "dotenv": "^17.4.2",
     "eslint": "^10.7.0",
     "mysql2": "^3.14.0",

@@ -28,6 +28,50 @@ async function setupSql(attributes, options = {}) {
 }
 
 describe('SQL and validation hardening', () => {
+  it('matches dates, nullable comparisons and empty logical groups consistently', async () => {
+    const attributes = {
+      id: { type: DataTypes.INTEGER, primaryKey: true },
+      n: { type: DataTypes.INTEGER, allowNull: true },
+      date: { type: DataTypes.DATE, allowNull: true }
+    };
+    const cases = [['sql', () => setupSql(attributes)]];
+    if (testAdapterName() === 'sqlite') cases.push(['map', () => setup(new MapAdapter(), attributes)]);
+    for (const [name, factory] of cases) {
+      const { ModelClass } = await factory();
+      await ModelClass.bulkCreate([
+        { id: 1, n: null, date: new Date('2026-12-09T03:00:00.000Z') },
+        { id: 2, n: 2, date: new Date('2026-12-10T03:00:00.000Z') },
+        { id: 3, n: 0, date: new Date('2026-12-09T03:00:00.000Z') }
+      ]);
+      for (const [where, ids] of [
+        [{ date: new Date('2026-12-09T03:00:00.000Z') }, [1, 3]],
+        [{ date: { [Op.ne]: new Date('2026-12-09T03:00:00.000Z') } }, [2]],
+        [{ date: { [Op.in]: [new Date('2026-12-09T03:00:00.000Z')] } }, [1, 3]],
+        [{ n: { [Op.ne]: 2 } }, [3]],
+        [{ n: { [Op.gt]: 0 } }, [2]],
+        [{ n: { [Op.gte]: 0 } }, [2, 3]],
+        [{ n: { [Op.lt]: 2 } }, [3]],
+        [{ n: { [Op.lte]: 0 } }, [3]],
+        [{ n: null }, [1]],
+        [{ n: { [Op.ne]: null } }, [2, 3]],
+        [{ n: { [Op.gte]: null } }, []],
+        [{ [Op.or]: [] }, [1, 2, 3]],
+        [{ [Op.or]: [{}, { n: 2 }] }, [2]],
+        [{ [Op.or]: [{ [Op.and]: [] }] }, [1, 2, 3]],
+        [{ [Op.and]: [{ n: 2 }, { [Op.or]: [] }] }, [2]],
+        [{ [Op.or]: [{ n: { [Op.ne]: 2 } }, { id: 2 }] }, [2, 3]]
+      ]) {
+        const rows = await ModelClass.findAll({ where, order: [['id', 'ASC']] });
+        assert.deepEqual(rows.map(row => row.getDataValue('id')), ids, name);
+        assert.equal(await ModelClass.count({ where }), ids.length, name);
+      }
+      await ModelClass.update({ n: 5 }, { where: { date: new Date('2026-12-09T03:00:00.000Z') } });
+      assert.equal(await ModelClass.count({ where: { n: 5 } }), 2, name);
+      assert.equal(await ModelClass.destroy({ where: { n: { [Op.ne]: 5 } } }), 1, name);
+      assert.equal(await ModelClass.count(), 2, name);
+    }
+  });
+
   it('rejects injected and unknown order clauses', async () => {
     const { ModelClass } = await setupSql({
       id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },

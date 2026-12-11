@@ -389,6 +389,17 @@ export class MapAdapter extends BaseAdapter {
   constructor(options?: AdapterOptions);
 }
 
+export interface DBFAdapterOptions extends AdapterOptions {
+  /** Base directory containing the .dbf files. Required. */
+  directory: string;
+  /** Character encoding for reading .dbf files. Defaults to 'ISO-8859-1'. */
+  encoding?: string;
+}
+
+export class DBFAdapter extends BaseAdapter {
+  constructor(options?: DBFAdapterOptions);
+}
+
 export const DataTypes: Record<string, any>;
 export const Op: Record<string, symbol>;
 

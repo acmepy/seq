@@ -968,16 +968,28 @@ export class DMLAbstract extends BaseAbstract {
   _matchWhere(record, where) {
     for (const [key, value] of this._whereEntries(where)) {
       if (key === Op.and) {
-        if (!value.every(item => this._matchWhere(record, item))) return false;
+        const children = value.filter(hasEffectiveWhere);
+        if (!children.every(item => this._matchWhere(record, item))) return false;
         continue;
       }
       if (key === Op.or) {
-        if (!value.some(item => this._matchWhere(record, item))) return false;
+        const children = value.filter(hasEffectiveWhere);
+        if (children.length && !children.some(item => this._matchWhere(record, item))) return false;
         continue;
       }
 
-      const { op, value: opValue } = resolveWhereValue(value);
-      const recordValue = record[key];
+      const { op, value: rawValue } = resolveWhereValue(value);
+      const comparable = item => item instanceof Date ? item.getTime() : item;
+      const opValue = Array.isArray(rawValue) ? rawValue.map(comparable) : comparable(rawValue);
+      const recordValue = comparable(record[key]);
+      // SQL emits IS [NOT] NULL only for explicit eq/ne null predicates.
+      if ((op === Op.eq || op === Op.ne) && opValue === null) {
+        if ((recordValue == null) !== (op === Op.eq)) return false;
+        continue;
+      }
+      // Ordinary comparisons with NULL are UNKNOWN, so they cannot match WHERE.
+      if ([Op.eq, Op.ne, Op.gt, Op.gte, Op.lt, Op.lte].includes(op)
+        && (recordValue == null || opValue == null)) return false;
       switch (op) {
         case Op.eq:
           if (recordValue !== opValue) return false;

@@ -5,6 +5,7 @@ export { Association } from './core/Association.js';
 export { BaseAdapter } from './adapters/BaseAdapter.js';
 export { ErrorAbstract } from './adapters/abstract/ErrorAbstract.js';
 export { MapAdapter } from './adapters/map/MapAdapter.js';
+export { DBFAdapter } from './adapters/dbf/DBFAdapter.js';
 export { SQLiteAdapter } from './adapters/sqlite/SQLiteAdapter.js';
 export { SQLiteError } from './adapters/sqlite/SQLiteError.js';
 export { MySQLAdapter } from './adapters/mysql/MySQLAdapter.js';
