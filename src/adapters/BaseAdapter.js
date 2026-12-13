@@ -128,6 +128,26 @@ export class BaseAdapter {
     return this._naming;
   }
 
+  /**
+   * Declarative migration capabilities of this adapter.
+   * Adapters override only the values that differ from these conservative
+   * defaults. The migration planner uses this instead of engine checks.
+   * @returns {{writable: boolean, addColumn: boolean, alterColumn: boolean, renameColumn: boolean, dropColumn: boolean, addIndex: boolean, addConstraint: boolean, expressions: boolean, transactions: boolean}}
+   */
+  get capabilities() {
+    return {
+      writable: true,
+      addColumn: true,
+      alterColumn: false,
+      renameColumn: false,
+      dropColumn: false,
+      addIndex: true,
+      addConstraint: true,
+      expressions: false,
+      transactions: true
+    };
+  }
+
   resolveTableName(modelClass) {
     if (modelClass.tableName != null) return modelClass.tableName;
     const name = (this.naming.prefix ? `${this.naming.prefix}${initCap(modelClass.modelName)}` : modelClass.modelName).replace(/[^A-Za-z0-9_$#]+/g, '_');

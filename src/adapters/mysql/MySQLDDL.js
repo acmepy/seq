@@ -142,6 +142,23 @@ export class MySQLDDL extends DDLAbstract {
     };
   }
 
+  async inspectStructure(tableName) {
+    const base = await super.inspectStructure(tableName);
+    const indexRows = await this.executeQueryAll(
+      'SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+      [tableName]
+    );
+    const fkRows = await this.executeQueryAll(
+      'SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL',
+      [tableName]
+    );
+    return {
+      ...base,
+      indexes: indexRows.map(row => ({ name: row.INDEX_NAME })),
+      foreignKeys: fkRows.map(row => ({ constraintName: row.CONSTRAINT_NAME, name: row.CONSTRAINT_NAME }))
+    };
+  }
+
   async introspectDefinition(definition) {
     const def = this.normalizeDefinition(definition);
     const columnsInfo = await this.executeQueryAll(

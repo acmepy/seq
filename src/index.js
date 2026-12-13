@@ -23,5 +23,6 @@ export {
   ModelError,
   ValidationError,
   AdapterError,
-  TenantError
+  TenantError,
+  MigrationError
 } from './core/errors/index.js';

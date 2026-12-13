@@ -1397,6 +1397,36 @@ class Model {
 
     this.primaryKeyAttribute = this.primaryKeyAttributes.length === 1 ? this.primaryKeyAttributes[0] : null;
 
+    // Schema versioning — models without a version stay outside migrations
+    this.version = options.version === undefined ? null : options.version;
+    if (this.version !== null && (!Number.isInteger(this.version) || this.version < 1)) {
+      throw new ModelError('Model version must be a positive integer', { code: 'SEQ_MODEL_INVALID_VERSION', details: { model: this.modelName || options.modelName } });
+    }
+    for (const [name, def] of Object.entries(this.rawAttributes)) {
+      const since = def.since === undefined ? 1 : def.since;
+      const version = def.version === undefined ? since : def.version;
+      if (!Number.isInteger(since) || since < 1 || !Number.isInteger(version) || version < 1 || version < since) {
+        throw new ModelError(`Attribute "${name}" has inconsistent version metadata`, {
+          code: 'SEQ_MODEL_INVALID_ATTRIBUTE_VERSION',
+          details: { model: this.modelName || options.modelName, attribute: name, since, version }
+        });
+      }
+      if (this.version !== null && version > this.version) {
+        throw new ModelError(`Attribute "${name}" version ${version} exceeds model version ${this.version}`, {
+          code: 'SEQ_MODEL_ATTRIBUTE_VERSION_AHEAD',
+          details: { model: this.modelName || options.modelName, attribute: name, since, version, modelVersion: this.version }
+        });
+      }
+      this.rawAttributes[name].since = since;
+      this.rawAttributes[name].version = version;
+      if (def.renameFrom !== undefined && (typeof def.renameFrom !== 'string' || def.renameFrom.trim() === '')) {
+        throw new ModelError(`Attribute "${name}" renameFrom must be a non-empty string`, {
+          code: 'SEQ_MODEL_INVALID_RENAME_FROM',
+          details: { model: this.modelName || options.modelName, attribute: name }
+        });
+      }
+    }
+
     // Timestamps
     const timestamps = options.timestamps !== undefined ? options.timestamps : true;
     this.options = { ...options, timestamps };
@@ -2613,6 +2643,725 @@ function copyCachedValue(value) {
 }
 
 /**
+ * Error raised by the declarative migration system.
+ */
+class MigrationError extends SeqError {
+  /**
+   * @param {string} message
+   * @param {object} [options]
+   * @param {string} [options.code]
+   * @param {*} [options.details]
+   * @param {*} [options.cause]
+   */
+  constructor(message, options = {}) {
+    super(message, options);
+    this.name = 'MigrationError';
+    this.code = options.code || 'SEQ_MIGRATION_ERROR';
+  }
+}
+
+/**
+ * Persists installed model versions in an internal `seq_schema` table.
+ *
+ * The table is created directly through the DDL contract. Its model is never
+ * registered in Seq's model registry or sync pipeline, which avoids circular
+ * dependencies with the migration system itself.
+ */
+class SchemaRegistry {
+  /**
+   * @param {import('../Seq.js').Seq} seq
+   */
+  constructor(seq) {
+    this._seq = seq;
+    this.tableName = 'seq_schema';
+    this._model = null;
+  }
+
+  get model() {
+    if (!this._model) {
+      class SeqSchema extends Model {}
+      SeqSchema.init({
+        model: { type: DataTypes.STRING(255), allowNull: false, unique: true },
+        version: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
+        targetVersion: { type: DataTypes.INTEGER, allowNull: true },
+        status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'applied' },
+        operations: { type: DataTypes.ARRAY(), allowNull: true },
+        error: { type: DataTypes.STRING(4000), allowNull: true },
+        startedAt: { type: DataTypes.DATE, allowNull: true },
+        finishedAt: { type: DataTypes.DATE, allowNull: true }
+      }, {
+        seq: this._seq,
+        modelName: 'SeqSchema',
+        tableName: this.tableName,
+        timestamps: false
+      });
+      this._model = SeqSchema;
+    }
+    return this._model;
+  }
+
+  _definition() {
+    return this._seq.buildTableDefinition(this.model);
+  }
+
+  async exists() {
+    return this._adapter.ddl.hasTable(this.tableName);
+  }
+
+  get _adapter() {
+    return this._seq.adapter;
+  }
+
+  /**
+   * Creates the internal table if needed and registers its schema so DML works.
+   */
+  async ensureTable() {
+    const adapter = this._adapter;
+    if (adapter.schemas.has(this.tableName)) return;
+    if (await this.exists()) {
+      const definition = this._definition();
+      const introspected = typeof adapter.ddl.introspectDefinition === 'function'
+        ? await adapter.ddl.introspectDefinition(definition)
+        : adapter.ddl.normalizeDefinition(definition);
+      adapter.ddl._registerSchema(introspected, { preserveConstraints: true });
+      return;
+    }
+    await adapter.ddl.createTable(this._definition());
+  }
+
+  async read() {
+    if (!(await this.exists())) return [];
+    await this.ensureTable();
+    const rows = await this._adapter.dml.selectAll(this.model, {});
+    return rows.map(row => row.dataValues ? { ...row.dataValues } : { ...row });
+  }
+
+  async get(modelName) {
+    const rows = await this.read();
+    return rows.find(row => row.model === modelName) || null;
+  }
+
+  async write(record) {
+    await this.ensureTable();
+    const existing = await this.get(record.model);
+    if (existing) {
+      await this._adapter.dml.update(this.model, record, { where: { model: record.model } });
+      return;
+    }
+    await this._adapter.dml.insert(this.model, record, {});
+  }
+
+  /**
+   * Marks a model as being migrated. Used as a persistent guard against
+   * concurrent migrations and partially applied runs.
+   */
+  async markRunning(modelName, target, operations) {
+    const previous = await this.get(modelName);
+    await this.write({
+      model: modelName,
+      version: previous?.version ?? 0,
+      targetVersion: target,
+      status: 'running',
+      operations,
+      error: null,
+      startedAt: new Date(),
+      finishedAt: null
+    });
+  }
+
+  async markApplied(modelName, target, operations) {
+    await this.write({
+      model: modelName,
+      version: target,
+      targetVersion: target,
+      status: 'applied',
+      operations,
+      error: null,
+      startedAt: null,
+      finishedAt: null
+    });
+  }
+
+  async markFailed(modelName, target, operations, error) {
+    const previous = await this.get(modelName);
+    await this.write({
+      model: modelName,
+      version: previous?.version ?? 0,
+      targetVersion: target,
+      status: 'failed',
+      operations,
+      error: error ? JSON.stringify({ name: error.name, message: error.message, code: error.code ?? null }) : null,
+      startedAt: null,
+      finishedAt: null
+    });
+  }
+}
+
+const ORDER = {
+  createTable: 0,
+  adopt: 1,
+  renameColumn: 2,
+  addColumn: 3,
+  modifyColumn: 4,
+  changeDefault: 5,
+  createIndex: 6,
+  addForeignKey: 7
+};
+
+function normalizeName(name) {
+  return String(name ?? '').replaceAll('_', '').toLowerCase();
+}
+
+function compareName(a, b) {
+  return normalizeName(a) === normalizeName(b);
+}
+
+function parseLength(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const match = String(value).match(/\(\s*(\d+)\s*(?:,\s*\d+)?\s*\)/);
+  return match ? Number(match[1]) : null;
+}
+
+function desiredLength(def) {
+  const direct = parseLength(def?.length);
+  if (direct !== null) return direct;
+  return parseLength(def?.type?.options?.length);
+}
+
+function normalizeDefault(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'function') return undefined;
+  if (value instanceof Date) return value.toISOString();
+  let text = String(value).trim();
+  if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) {
+    text = text.slice(1, -1).replaceAll("''", "'");
+  }
+  if (/^null$/i.test(text)) return null;
+  return text;
+}
+
+function findColumn(columns, name, definition) {
+  const direct = columns.find(column => compareName(column.name, name));
+  if (direct) return direct;
+  if (definition?.timestamps && (definition.createdAt === name || definition.updatedAt === name)) {
+    return columns.find(column => compareName(column.name, name));
+  }
+  return null;
+}
+
+/**
+ * Builds a dialect-independent migration plan by comparing model definitions
+ * against the real structure reported by the adapter.
+ *
+ * This function never touches the database.
+ *
+ * @param {object} options
+ * @param {Array<typeof import('../../core/Model.js').Model>} options.models
+ * @param {Array<object>} options.definitions - Table definitions built from models.
+ * @param {Array<object>} options.versions - Records from the internal version table.
+ * @param {(tableName: string) => Promise<object>} options.inspect - Structure inspector.
+ * @param {object} options.capabilities - Adapter capabilities.
+ * @returns {Promise<object>}
+ */
+async function buildMigrationPlan({ models = [], definitions = [], versions = [], inspect, capabilities = {} }) {
+  if (typeof inspect !== 'function') {
+    throw new MigrationError('A structure inspector is required to build a migration plan', { code: 'SEQ_MIGRATION_INSPECTOR_REQUIRED' });
+  }
+
+  const modelByTable = new Map();
+  for (const model of models) {
+    if (model.tableName) modelByTable.set(model.tableName, model);
+  }
+  const versionByModel = new Map(versions.map(record => [record.model, record]));
+  const operations = [];
+  const errors = [];
+  const entries = [];
+
+  for (const definition of definitions) {
+    const model = modelByTable.get(definition.tableName);
+    const target = model ? model.options?.version : null;
+    if (!model || !Number.isInteger(target) || target < 1) {
+      entries.push({
+        model: model?.modelName || definition.modelName || null,
+        table: definition.tableName,
+        installed: null,
+        target: target ?? null,
+        state: 'unversioned',
+        operations: [],
+        warnings: []
+      });
+      continue;
+    }
+
+    const installedRecord = versionByModel.get(model.modelName);
+    const installed = installedRecord?.version ?? null;
+    const entry = {
+      model: model.modelName,
+      table: definition.tableName,
+      installed,
+      target,
+      state: 'in-sync',
+      operations: [],
+      warnings: []
+    };
+
+    const push = operation => {
+      entry.operations.push(operation);
+      operations.push(operation);
+    };
+
+    let structure;
+    try {
+      structure = await inspect(definition.tableName);
+    } catch (error) {
+      if (error?.code === 'SEQ_ADAPTER_TABLE_NOT_FOUND' || error?.code === 'SEQ_MIGRATION_TABLE_NOT_FOUND') {
+        structure = null;
+      } else {
+        throw error;
+      }
+    }
+
+    if (!structure) {
+      entry.state = 'missing';
+      push({ action: 'createTable', model: model.modelName, table: definition.tableName, definition, supported: capabilities.writable !== false, destructive: false });
+      entries.push(entry);
+      continue;
+    }
+
+    if (installed === null) {
+      entry.state = 'adopt';
+      push({ action: 'adopt', model: model.modelName, table: definition.tableName, target, supported: true, destructive: false, requiresExplicit: true });
+      entries.push(entry);
+      continue;
+    }
+
+    if (installed > target) {
+      entry.state = 'ahead';
+      errors.push(new MigrationError(`Installed version ${installed} of model "${model.modelName}" is greater than defined version ${target}`, {
+        code: 'SEQ_MIGRATION_VERSION_AHEAD',
+        details: { model: model.modelName, installed, target }
+      }));
+      entries.push(entry);
+      continue;
+    }
+
+    const physicalColumns = Array.isArray(structure.columns)
+      ? structure.columns
+      : Object.entries(structure.columns || {}).map(([name, column]) => ({ name: column?.name || name, ...column }));
+
+    for (const [attrName, columnDef] of Object.entries(definition.columns || {})) {
+      const desiredName = columnDef.field || definition.attrToColumn?.[attrName] || attrName;
+      const raw = model.rawAttributes?.[attrName] || {};
+      const physical = findColumn(physicalColumns, desiredName, definition);
+
+      if (!physical) {
+        const renameFrom = raw.renameFrom;
+        const previous = renameFrom ? findColumn(physicalColumns, renameFrom, definition) : null;
+        if (previous) {
+          push({
+            action: 'renameColumn',
+            model: model.modelName,
+            table: definition.tableName,
+            column: desiredName,
+            from: previous.name,
+            to: desiredName,
+            supported: capabilities.renameColumn === true,
+            destructive: false,
+            reason: capabilities.renameColumn === true ? undefined : 'adapter does not support renaming columns'
+          });
+          continue;
+        }
+
+        const initialValue = Object.prototype.hasOwnProperty.call(raw, 'initialValue') ? raw.initialValue : columnDef.defaultValue;
+        const expression = initialValue && typeof initialValue === 'object' && typeof initialValue.expression === 'string';
+        const canInitialize = initialValue !== undefined || columnDef.allowNull !== false;
+        const supported = canInitialize && (!expression || capabilities.expressions === true);
+        push({
+          action: 'addColumn',
+          model: model.modelName,
+          table: definition.tableName,
+          column: desiredName,
+          attribute: attrName,
+          definition: columnDef,
+          initialValue,
+          supported,
+          destructive: false,
+          reason: !canInitialize ? 'NOT NULL column without initialValue or defaultValue'
+            : !supported ? 'initialValue expressions are not supported by this adapter'
+              : undefined
+        });
+        continue;
+      }
+
+      const desiredLen = desiredLength(columnDef);
+      const physicalLen = parseLength(physical.length ?? physical.type);
+      if (desiredLen !== null && physicalLen !== null && desiredLen !== physicalLen) {
+        const widening = desiredLen > physicalLen;
+        push({
+          action: 'modifyColumn',
+          model: model.modelName,
+          table: definition.tableName,
+          column: physical.name,
+          attribute: attrName,
+          from: physicalLen,
+          to: desiredLen,
+          destructive: !widening,
+          supported: widening && capabilities.alterColumn === true && capabilities.writable !== false,
+          reason: widening
+            ? (capabilities.alterColumn === true ? undefined : 'adapter does not support altering columns')
+            : 'reducing length may destroy data'
+        });
+      }
+
+      const desiredDefault = normalizeDefault(columnDef.defaultValue);
+      const physicalDefault = normalizeDefault(physical.defaultValue);
+      if (columnDef.defaultCurrentTimestamp !== true && desiredDefault !== undefined && desiredDefault !== physicalDefault) {
+        push({
+          action: 'changeDefault',
+          model: model.modelName,
+          table: definition.tableName,
+          column: physical.name,
+          attribute: attrName,
+          from: physicalDefault,
+          to: desiredDefault,
+          supported: capabilities.alterColumn === true && capabilities.writable !== false,
+          destructive: false,
+          reason: capabilities.alterColumn === true ? undefined : 'adapter does not support altering columns'
+        });
+      }
+    }
+
+    const desiredColumns = Object.entries(definition.columns || {})
+      .map(([attrName, columnDef]) => columnDef.field || definition.attrToColumn?.[attrName] || attrName);
+    for (const column of physicalColumns) {
+      const expected = desiredColumns.some(name => compareName(name, column.name));
+      if (!expected) entry.warnings.push({ type: 'unmanagedColumn', table: definition.tableName, column: column.name });
+    }
+
+    const inspectorNames = new Set((structure.indexes || []).map(index => index.name || index.constraintName));
+    for (const index of definition.indexes || []) {
+      if (!inspectorNames.has(index.name)) {
+        push({ action: 'createIndex', model: model.modelName, table: definition.tableName, definition: index, supported: capabilities.addIndex === true && capabilities.writable !== false, destructive: false });
+      }
+    }
+    for (const uk of definition.uniqueConstraints || []) {
+      if (!inspectorNames.has(uk.constraintName)) {
+        push({ action: 'createIndex', model: model.modelName, table: definition.tableName, definition: { ...uk, name: uk.constraintName, unique: true }, supported: capabilities.addIndex === true && capabilities.writable !== false, destructive: false });
+      }
+    }
+
+    const fkNames = new Set((structure.foreignKeys || []).map(fk => fk.constraintName || fk.name));
+    for (const fk of definition.foreignKeys || []) {
+      if (!fkNames.has(fk.constraintName)) {
+        push({ action: 'addForeignKey', model: model.modelName, table: definition.tableName, definition: fk, supported: capabilities.addConstraint === true && capabilities.writable !== false, destructive: false });
+      }
+    }
+
+    if (entry.operations.length > 0) entry.state = 'pending';
+    entries.push(entry);
+  }
+
+  operations.sort((a, b) => (ORDER[a.action] ?? 99) - (ORDER[b.action] ?? 99));
+  return { entries, operations, errors };
+}
+
+/**
+ * True when the attribute explicitly declares an initialValue, including an
+ * explicit `null`, `false`, `0` or empty string.
+ */
+function hasInitialValue(rawAttribute) {
+  return !!rawAttribute && Object.prototype.hasOwnProperty.call(rawAttribute, 'initialValue');
+}
+
+function isExpression(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && typeof value.expression === 'string' && value.expression.trim() !== '';
+}
+
+/**
+ * Resolves an initialValue into a column definition plus follow-up work.
+ *
+ * Context passed to custom functions is deliberately controlled:
+ * `{ db, adapter, model, attribute, tableName, column }`, where `db` is the
+ * active Seq adapter (ddl/dml/tcl are available through it).
+ *
+ * @param {object} options
+ * @param {object} options.columnDef - Column definition from the table definition.
+ * @param {object} options.rawAttribute - Raw attribute definition from the model.
+ * @param {object} options.context
+ * @param {object} options.capabilities
+ * @returns {Promise<{ columnDef: object, after: Function[] }>}
+ */
+async function prepareInitialValue({ columnDef, rawAttribute = {}, context, capabilities = {} }) {
+  const explicit = hasInitialValue(rawAttribute);
+  const value = explicit ? rawAttribute.initialValue : columnDef.defaultValue;
+  const after = [];
+
+  if (isExpression(value)) {
+    if (capabilities.expressions !== true) {
+      throw new MigrationError('initialValue expressions are not supported by this adapter', {
+        code: 'SEQ_MIGRATION_EXPRESSION_UNSUPPORTED',
+        details: { model: context.model?.modelName, attribute: context.attribute, expression: value.expression }
+      });
+    }
+    const expression = value.expression;
+    after.push(async () => {
+      const sql = `UPDATE ${context.adapter.ddl._q(context.tableName)} SET ${context.adapter.ddl._q(context.column)} = (${expression})`;
+      await context.adapter.ddl.execute(sql);
+    });
+    return { columnDef: { ...columnDef, allowNull: true }, after };
+  }
+
+  let resolved = value;
+  if (typeof value === 'function') {
+    resolved = await value({
+      db: context.adapter,
+      adapter: context.adapter,
+      model: context.model,
+      attribute: context.attribute,
+      tableName: context.tableName,
+      column: context.column
+    });
+    if (resolved === undefined) resolved = columnDef.defaultValue;
+  }
+
+  if (resolved === undefined) {
+    if (columnDef.allowNull === false) {
+      throw new MigrationError(`Cannot initialize NOT NULL attribute "${context.attribute}" without an initialValue or defaultValue`, {
+        code: 'SEQ_MIGRATION_INITIAL_VALUE_REQUIRED',
+        details: { model: context.model?.modelName, attribute: context.attribute }
+      });
+    }
+    return { columnDef, after };
+  }
+
+  if (resolved === null && columnDef.allowNull === false) {
+    throw new MigrationError(`Attribute "${context.attribute}" declared an explicit null initialValue but does not allow NULL`, {
+      code: 'SEQ_MIGRATION_INVALID_INITIAL_VALUE',
+      details: { model: context.model?.modelName, attribute: context.attribute }
+    });
+  }
+
+  return { columnDef: { ...columnDef, defaultValue: resolved }, after };
+}
+
+/**
+ * Coordinates declarative, version-driven schema migrations.
+ *
+ * Migrations are explicit: nothing runs on Seq.init(). `plan()` is read-only.
+ */
+class Migrator {
+  /**
+   * @param {import('../Seq.js').Seq} seq
+   */
+  constructor(seq) {
+    this._seq = seq;
+    this._registry = new SchemaRegistry(seq);
+  }
+
+  get adapter() {
+    return this._seq.adapter;
+  }
+
+  get capabilities() {
+    return this.adapter.capabilities || {};
+  }
+
+  _models() {
+    return [...this._seq.models].filter(model => model && model.modelName !== 'SeqSchema');
+  }
+
+  _definitions(models) {
+    return models.map(model => this._seq.buildTableDefinition(model));
+  }
+
+  async _versions() {
+    return this._registry.read();
+  }
+
+  async _inspect(tableName) {
+    const ddl = this.adapter.ddl;
+    if (typeof ddl.inspectStructure === 'function') return ddl.inspectStructure(tableName);
+    if (typeof ddl.describeTable === 'function') return ddl.describeTable(tableName);
+    throw new MigrationError('This adapter does not support schema inspection', {
+      code: 'SEQ_MIGRATION_INSPECTOR_REQUIRED',
+      details: { table: tableName }
+    });
+  }
+
+  /**
+   * Returns installed versions without inspecting table structure.
+   * @returns {Promise<Array<object>>}
+   */
+  async status() {
+    const versions = await this._versions();
+    const byModel = new Map(versions.map(record => [record.model, record]));
+    return this._models().map(model => {
+      const record = byModel.get(model.modelName) || null;
+      const target = model.options?.version ?? null;
+      return {
+        model: model.modelName,
+        table: model.tableName,
+        installed: record?.version ?? null,
+        target: Number.isInteger(target) ? target : null,
+        state: record?.status || (target ? 'uninstalled' : 'unversioned'),
+        pending: target ? (record?.version ?? 0) < target : false
+      };
+    });
+  }
+
+  /**
+   * Returns a read-only plan of pending operations.
+   * @param {object} [options]
+   * @param {string|string[]} [options.model]
+   * @returns {Promise<object>}
+   */
+  async plan(options = {}) {
+    const models = this._models().filter(model => this._matches(model, options.model));
+    const versions = await this._versions();
+    return buildMigrationPlan({
+      models,
+      definitions: this._definitions(models),
+      versions,
+      inspect: tableName => this._inspect(tableName),
+      capabilities: this.capabilities
+    });
+  }
+
+  _matches(model, selector) {
+    if (selector === undefined) return true;
+    if (Array.isArray(selector)) return selector.includes(model.modelName) || selector.includes(model.tableName);
+    return selector === model.modelName || selector === model.tableName;
+  }
+
+  /**
+   * Executes pending migrations.
+   * @param {object} [options]
+   * @param {string|string[]} [options.model]
+   * @param {boolean|string[]} [options.adopt] - Explicitly adopt tables without a version record.
+   * @returns {Promise<object>}
+   */
+  async up(options = {}) {
+    const versions = await this._versions();
+    const running = versions.find(record => record.status === 'running');
+    if (running) {
+      throw new MigrationError(`Model "${running.model}" has a migration in progress`, {
+        code: 'SEQ_MIGRATION_IN_PROGRESS',
+        details: { model: running.model }
+      });
+    }
+
+    const plan = await this.plan(options);
+    if (plan.errors.length > 0) throw plan.errors[0];
+
+    await this._registry.ensureTable();
+
+    const applied = [];
+    const skipped = [];
+
+    for (const entry of plan.entries) {
+      if (!['missing', 'adopt', 'pending'].includes(entry.state)) continue;
+
+      if (entry.state === 'adopt' && !this._isAdopted(entry.model, options.adopt)) {
+        throw new MigrationError(`Table "${entry.table}" exists without a recorded version; adoption is required`, {
+          code: 'SEQ_MIGRATION_ADOPTION_REQUIRED',
+          details: { model: entry.model, table: entry.table }
+        });
+      }
+
+      const operations = entry.operations.map(operation => ({ ...operation }));
+      await this._registry.markRunning(entry.model, entry.target, operations.map(op => ({ action: op.action, supported: op.supported })));
+
+      try {
+        for (const operation of operations) {
+          const executed = await this._executeOperation(entry, operation);
+          if (!executed) skipped.push({ model: entry.model, table: entry.table, action: operation.action, reason: operation.reason });
+        }
+        await this._verify(entry);
+        await this._registry.markApplied(entry.model, entry.target, operations.map(op => ({ action: op.action, supported: op.supported })));
+        applied.push({ model: entry.model, table: entry.table, version: entry.target });
+      } catch (error) {
+        await this._registry.markFailed(entry.model, entry.target, operations.map(op => ({ action: op.action, supported: op.supported })), error);
+        throw error;
+      }
+    }
+
+    this._seq._log('info', {
+      type: 'migration',
+      message: 'Migration complete',
+      applied: applied.length,
+      skipped: skipped.length
+    });
+    return { applied, skipped, plan };
+  }
+
+  _isAdopted(modelName, adopt) {
+    if (adopt === true) return true;
+    if (Array.isArray(adopt)) return adopt.includes(modelName);
+    return false;
+  }
+
+  async _executeOperation(entry, operation) {
+    const ddl = this.adapter.ddl;
+    const model = this._seq.getModel(entry.model);
+
+    if (operation.action === 'createTable') {
+      await ddl.createTable(operation.definition);
+      return true;
+    }
+    if (operation.action === 'adopt') return true;
+
+    if (operation.supported === false) return false;
+
+    if (operation.action === 'addColumn') {
+      const { columnDef, after } = await prepareInitialValue({
+        columnDef: operation.definition,
+        rawAttribute: model?.rawAttributes?.[operation.attribute] || {},
+        context: {
+          adapter: this.adapter,
+          db: this.adapter,
+          model,
+          attribute: operation.attribute,
+          tableName: entry.table,
+          column: operation.column
+        },
+        capabilities: this.capabilities
+      });
+      await ddl.addColumns(entry.table, { [operation.attribute]: columnDef });
+      for (const callback of after) await callback();
+      return true;
+    }
+
+    if (operation.action === 'createIndex') {
+      const definition = operation.definition;
+      if (definition.unique === true) await ddl.addUniqueConstraint(entry.table, definition);
+      else await ddl.addIndex(entry.table, definition);
+      return true;
+    }
+
+    if (operation.action === 'addForeignKey') {
+      await ddl.addForeignKey(entry.table, operation.definition);
+      return true;
+    }
+
+    return false;
+  }
+
+  async _verify(entry) {
+    if (this.capabilities.writable === false) return;
+    try {
+      await this._inspect(entry.table);
+    } catch (error) {
+      throw new MigrationError(`Migration verification failed for table "${entry.table}"`, {
+        code: 'SEQ_MIGRATION_VERIFY_FAILED',
+        cause: error,
+        details: { model: entry.model, table: entry.table }
+      });
+    }
+  }
+}
+
+/**
  * Main Seq ORM class. Entry point for creating an ORM instance.
  */
 class Seq {
@@ -2671,6 +3420,15 @@ class Seq {
    */
   get models() {
     return this._buildModelMap(this._registry.all());
+  }
+
+  /**
+   * Declarative migration API: status(), plan() and up().
+   * @returns {import('./migrations/Migrator.js').Migrator}
+   */
+  get migrate() {
+    if (!this._migrator) this._migrator = new Migrator(this);
+    return this._migrator;
   }
 
   /**
@@ -3307,6 +4065,26 @@ class BaseAdapter {
     return this._naming;
   }
 
+  /**
+   * Declarative migration capabilities of this adapter.
+   * Adapters override only the values that differ from these conservative
+   * defaults. The migration planner uses this instead of engine checks.
+   * @returns {{writable: boolean, addColumn: boolean, alterColumn: boolean, renameColumn: boolean, dropColumn: boolean, addIndex: boolean, addConstraint: boolean, expressions: boolean, transactions: boolean}}
+   */
+  get capabilities() {
+    return {
+      writable: true,
+      addColumn: true,
+      alterColumn: false,
+      renameColumn: false,
+      dropColumn: false,
+      addIndex: true,
+      addConstraint: true,
+      expressions: false,
+      transactions: true
+    };
+  }
+
   resolveTableName(modelClass) {
     if (modelClass.tableName != null) return modelClass.tableName;
     const name = (this.naming.prefix ? `${this.naming.prefix}${initCap(modelClass.modelName)}` : modelClass.modelName).replace(/[^A-Za-z0-9_$#]+/g, '_');
@@ -3795,6 +4573,40 @@ class DDLAbstract extends BaseAbstract {
    */
   async listTables() {
     throw new AdapterError('DDL listTables is not implemented by this adapter', { code: 'SEQ_DDL_NOT_IMPLEMENTED' });
+  }
+
+  /**
+   * Executes a raw DDL statement. Adapters backed by a SQL driver may override
+   * this with their native execution path.
+   * @param {string} sql
+   * @param {*[]} [params]
+   */
+  async execute(sql, params = []) {
+    const db = this._adapter._db;
+    if (!db || typeof db.prepare !== 'function') {
+      throw new AdapterError('DDL execute is not implemented by this adapter', { code: 'SEQ_DDL_NOT_IMPLEMENTED' });
+    }
+    return this._measureSql(sql, params, () => db.prepare(sql).run(...params));
+  }
+
+  /**
+   * Returns the real table structure in a normalized, dialect-independent
+   * shape. Adapters with richer catalogs can extend the default result.
+   * @param {string} tableName
+   * @returns {Promise<{tableName: string, columns: object[], indexes: object[], foreignKeys: object[], writable: boolean}>}
+   */
+  async inspectStructure(tableName) {
+    const described = await this.describeTable(tableName);
+    const columns = Array.isArray(described.columns)
+      ? described.columns
+      : Object.entries(described.columns || {}).map(([name, column]) => ({ name: column?.name || name, ...column }));
+    return {
+      tableName,
+      columns,
+      indexes: [],
+      foreignKeys: [],
+      writable: this._adapter.capabilities?.writable !== false
+    };
   }
 
   /**
@@ -6519,6 +7331,18 @@ class DBFAdapter extends BaseAdapter {
     this.tcl = new DBFTCL(this);
   }
 
+  get capabilities() {
+    return {
+      ...super.capabilities,
+      writable: false,
+      addColumn: false,
+      addIndex: false,
+      addConstraint: false,
+      expressions: false,
+      transactions: false
+    };
+  }
+
   async connect() {
     try {
       await access(this.options.directory, constants.R_OK);
@@ -6661,6 +7485,25 @@ class SQLiteDDL extends DDLAbstract {
     const sql = `PRAGMA table_info(${this._q(tableName)})`;
     const rows = this._measureSql(sql, [], () => this._db().prepare(sql).all());
     return { tableName, columns: rows.map(row => ({ name: row.name, type: row.type, allowNull: !row.notnull, primaryKey: !!row.pk, defaultValue: row.dflt_value })) };
+  }
+
+  async inspectStructure(tableName) {
+    const base = await super.inspectStructure(tableName);
+    const indexSql = `PRAGMA index_list(${this._q(tableName)})`;
+    const indexRows = this._measureSql(indexSql, [], () => this._db().prepare(indexSql).all());
+    const indexes = indexRows
+      .filter(row => row.origin !== 'pk')
+      .map(row => ({ name: row.name, unique: !!row.unique }));
+
+    const fkSql = `PRAGMA foreign_key_list(${this._q(tableName)})`;
+    const fkRows = this._measureSql(fkSql, [], () => this._db().prepare(fkSql).all());
+    const foreignKeys = [];
+    for (const row of fkRows) {
+      if (row.seq !== 0) continue;
+      const constraintName = `fk_${tableName}_${row.from}`;
+      foreignKeys.push({ constraintName, name: constraintName, column: row.from, table: row.table, to: row.to });
+    }
+    return { ...base, indexes, foreignKeys };
   }
 
   introspectDefinition(definition) {
@@ -7068,6 +7911,10 @@ class SQLiteAdapter extends BaseAdapter {
     this.tcl = new SQLiteTCL(this);
   }
 
+  get capabilities() {
+    return { ...super.capabilities, expressions: true };
+  }
+
   static async _loadDatabase() {
     if (!Database) {
       const module = await import('better-sqlite3');
@@ -7392,6 +8239,23 @@ class MySQLDDL extends DDLAbstract {
         autoIncrement: String(row.EXTRA || '').includes('auto_increment'),
         defaultValue: row.COLUMN_DEFAULT
       }))
+    };
+  }
+
+  async inspectStructure(tableName) {
+    const base = await super.inspectStructure(tableName);
+    const indexRows = await this.executeQueryAll(
+      'SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+      [tableName]
+    );
+    const fkRows = await this.executeQueryAll(
+      'SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL',
+      [tableName]
+    );
+    return {
+      ...base,
+      indexes: indexRows.map(row => ({ name: row.INDEX_NAME })),
+      foreignKeys: fkRows.map(row => ({ constraintName: row.CONSTRAINT_NAME, name: row.CONSTRAINT_NAME }))
     };
   }
 
@@ -7754,6 +8618,10 @@ class MySQLAdapter extends BaseAdapter {
     this.tcl = new MySQLTCL(this);
   }
 
+  get capabilities() {
+    return { ...super.capabilities, expressions: true };
+  }
+
   static async _loadClient() {
     if (!mysqlClient) mysqlClient = await import('mysql2/promise');
     return mysqlClient;
@@ -8079,7 +8947,17 @@ class Oracle11DDL extends DDLAbstract {
     if (!(await this.hasTable(tableName))) throw new AdapterError(`Table "${tableName}" does not exist`, { code: 'SEQ_ADAPTER_TABLE_NOT_FOUND' });
     const rows = await this.executeQueryAll('SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE, DATA_DEFAULT FROM USER_TAB_COLUMNS WHERE TABLE_NAME = ? ORDER BY COLUMN_ID', [tableName]);
     const primaryKeys = new Set((await this.executeQueryAll('SELECT COLUMN_NAME FROM USER_CONS_COLUMNS WHERE TABLE_NAME = ? AND CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM USER_CONSTRAINTS WHERE TABLE_NAME = ? AND CONSTRAINT_TYPE = \'P\')', [tableName, tableName])).map(row => row.COLUMN_NAME));
-    return { tableName, columns: rows.map(row => ({ name: row.COLUMN_NAME, type: row.DATA_TYPE, allowNull: row.NULLABLE === 'Y', primaryKey: primaryKeys.has(row.COLUMN_NAME), autoIncrement: false, defaultValue: row.DATA_DEFAULT })) };
+    return { tableName, columns: rows.map(row => ({ name: row.COLUMN_NAME, type: row.DATA_TYPE, length: row.DATA_LENGTH, allowNull: row.NULLABLE === 'Y', primaryKey: primaryKeys.has(row.COLUMN_NAME), autoIncrement: false, defaultValue: row.DATA_DEFAULT })) };
+  }
+  async inspectStructure(tableName) {
+    const base = await super.inspectStructure(tableName);
+    const indexRows = await this.executeQueryAll('SELECT INDEX_NAME FROM USER_INDEXES WHERE TABLE_NAME = ?', [tableName]);
+    const fkRows = await this.executeQueryAll("SELECT CONSTRAINT_NAME FROM USER_CONSTRAINTS WHERE TABLE_NAME = ? AND CONSTRAINT_TYPE = 'R'", [tableName]);
+    return {
+      ...base,
+      indexes: indexRows.map(row => ({ name: row.INDEX_NAME })),
+      foreignKeys: fkRows.map(row => ({ constraintName: row.CONSTRAINT_NAME, name: row.CONSTRAINT_NAME }))
+    };
   }
   async introspectDefinition(definition) {
     const def = this.normalizeDefinition(definition);
@@ -8379,6 +9257,10 @@ class Oracle11Adapter extends BaseAdapter {
     this._pool = null; this._connectionOptions = this._normalizeConnectionOptions(options);
     this.ddl = new Oracle11DDL(this); this.dml = new Oracle11DML(this); this.dcl = null; this.tcl = new Oracle11TCL(this);
   }
+  get capabilities() {
+    return { ...super.capabilities, expressions: true, transactions: false };
+  }
+
   static async _loadClient() {
     if (!util.isDate) util.isDate = value => value instanceof Date;
     if (!oracleClient) oracleClient = await import('oracledb');
@@ -8608,5 +9490,5 @@ class Oracle26Adapter extends Oracle11Adapter {
   }
 }
 
-export { AdapterError, Association, BaseAdapter, ConfigurationError, DBFAdapter, DataTypes, ErrorAbstract, MapAdapter, Model, ModelError, ModelRegistry, MySQLAdapter, MySQLError, Op, Oracle11Adapter, Oracle11Error, Oracle12Adapter, Oracle26Adapter, SQLiteAdapter, SQLiteError, Seq, SeqError, TenantError, ValidationError };
+export { AdapterError, Association, BaseAdapter, ConfigurationError, DBFAdapter, DataTypes, ErrorAbstract, MapAdapter, MigrationError, Model, ModelError, ModelRegistry, MySQLAdapter, MySQLError, Op, Oracle11Adapter, Oracle11Error, Oracle12Adapter, Oracle26Adapter, SQLiteAdapter, SQLiteError, Seq, SeqError, TenantError, ValidationError };
 //# sourceMappingURL=seq.js.map

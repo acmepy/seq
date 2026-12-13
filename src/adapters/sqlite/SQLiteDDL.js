@@ -93,6 +93,25 @@ export class SQLiteDDL extends DDLAbstract {
     return { tableName, columns: rows.map(row => ({ name: row.name, type: row.type, allowNull: !row.notnull, primaryKey: !!row.pk, defaultValue: row.dflt_value })) };
   }
 
+  async inspectStructure(tableName) {
+    const base = await super.inspectStructure(tableName);
+    const indexSql = `PRAGMA index_list(${this._q(tableName)})`;
+    const indexRows = this._measureSql(indexSql, [], () => this._db().prepare(indexSql).all());
+    const indexes = indexRows
+      .filter(row => row.origin !== 'pk')
+      .map(row => ({ name: row.name, unique: !!row.unique }));
+
+    const fkSql = `PRAGMA foreign_key_list(${this._q(tableName)})`;
+    const fkRows = this._measureSql(fkSql, [], () => this._db().prepare(fkSql).all());
+    const foreignKeys = [];
+    for (const row of fkRows) {
+      if (row.seq !== 0) continue;
+      const constraintName = `fk_${tableName}_${row.from}`;
+      foreignKeys.push({ constraintName, name: constraintName, column: row.from, table: row.table, to: row.to });
+    }
+    return { ...base, indexes, foreignKeys };
+  }
+
   introspectDefinition(definition) {
     const def = this.normalizeDefinition(definition);
     const tableInfoSql = `PRAGMA table_info(${this._q(def.tableName)})`;

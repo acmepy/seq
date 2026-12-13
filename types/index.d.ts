@@ -46,6 +46,14 @@ export interface AttributeDefinition {
   validate?: AttributeValidation;
   get?: () => unknown;
   set?: (value: unknown) => void;
+  /** Version in which the attribute was introduced. Defaults to 1. */
+  since?: number;
+  /** Version of the attribute's last modification. Defaults to `since`. */
+  version?: number;
+  /** Value used to initialize existing records when the attribute is added. */
+  initialValue?: unknown | { expression: string } | ((context: MigrationInitializationContext) => unknown | Promise<unknown>);
+  /** Previous attribute name when the attribute was renamed. */
+  renameFrom?: string;
 }
 
 export type AttributeMap = Record<string, AttributeDefinition>;
@@ -66,6 +74,75 @@ export interface ModelOptions {
   }>;
   hooks?: Record<string, Function | Function[]>;
   alias?: string;
+  /** Schema version. Models without a version do not participate in migrations. */
+  version?: number;
+}
+
+export interface MigrationInitializationContext {
+  db: BaseAdapter;
+  adapter: BaseAdapter;
+  model: ModelStatic;
+  attribute: string;
+  tableName: string;
+  column: string;
+}
+
+export interface AdapterCapabilities {
+  writable: boolean;
+  addColumn: boolean;
+  alterColumn: boolean;
+  renameColumn: boolean;
+  dropColumn: boolean;
+  addIndex: boolean;
+  addConstraint: boolean;
+  expressions: boolean;
+  transactions: boolean;
+}
+
+export interface MigrationOperation {
+  action: 'createTable' | 'adopt' | 'renameColumn' | 'addColumn' | 'modifyColumn' | 'changeDefault' | 'createIndex' | 'addForeignKey';
+  model: string;
+  table: string;
+  column?: string;
+  attribute?: string;
+  definition?: object;
+  supported: boolean;
+  destructive: boolean;
+  reason?: string;
+}
+
+export interface MigrationPlan {
+  entries: Array<{
+    model: string | null;
+    table: string;
+    installed: number | null;
+    target: number | null;
+    state: 'unversioned' | 'missing' | 'adopt' | 'ahead' | 'pending' | 'in-sync';
+    operations: MigrationOperation[];
+    warnings: object[];
+  }>;
+  operations: MigrationOperation[];
+  errors: Error[];
+}
+
+export interface MigrationStatus {
+  model: string;
+  table: string;
+  installed: number | null;
+  target: number | null;
+  state: string;
+  pending: boolean;
+}
+
+export interface MigrateOptions {
+  model?: string | string[];
+  adopt?: boolean | string[];
+}
+
+export class Migrator {
+  status(): Promise<MigrationStatus[]>;
+  plan(options?: MigrateOptions): Promise<MigrationPlan>;
+  up(options?: MigrateOptions): Promise<{ applied: object[]; skipped: object[]; plan: MigrationPlan }>;
 }
 
 export interface AssociationOptions {
@@ -240,6 +317,8 @@ export class Seq {
 
   get adapter(): BaseAdapter;
   get models(): ModelStatic[] & Record<string, ModelStatic>;
+  /** Declarative migration API. */
+  get migrate(): Migrator;
 
   database(): Promise<object>;
   authenticate(): Promise<boolean>;

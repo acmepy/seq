@@ -25,6 +25,10 @@ export class SQLiteAdapter extends BaseAdapter {
     this.tcl = new SQLiteTCL(this);
   }
 
+  get capabilities() {
+    return { ...super.capabilities, expressions: true };
+  }
+
   static async _loadDatabase() {
     if (!Database) {
       const module = await import('better-sqlite3');

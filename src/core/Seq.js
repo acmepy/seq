@@ -4,6 +4,7 @@ import { Model } from './Model.js';
 import { ConfigurationError } from './errors/ConfigurationError.js';
 import { Cache } from '../cache/Cache.js';
 import { TenantResolver, tenantConfig, modelTenant } from './TenantResolver.js';
+import { Migrator } from './migrations/Migrator.js';
 
 /**
  * Main Seq ORM class. Entry point for creating an ORM instance.
@@ -64,6 +65,15 @@ export class Seq {
    */
   get models() {
     return this._buildModelMap(this._registry.all());
+  }
+
+  /**
+   * Declarative migration API: status(), plan() and up().
+   * @returns {import('./migrations/Migrator.js').Migrator}
+   */
+  get migrate() {
+    if (!this._migrator) this._migrator = new Migrator(this);
+    return this._migrator;
   }
 
   /**

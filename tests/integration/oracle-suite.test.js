@@ -15,6 +15,7 @@ await import('../include.test.js');
 await import('../logging-levels.test.js');
 await import('../model-crud.test.js');
 await import('../model-init.test.js');
+await import('../migrations.test.js');
 await import('../naming-conventions.test.js');
 await import('../nested-create.test.js');
 await import('../nested-update.test.js');

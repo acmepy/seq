@@ -25,6 +25,10 @@ export class Oracle11Adapter extends BaseAdapter {
     this._pool = null; this._connectionOptions = this._normalizeConnectionOptions(options);
     this.ddl = new Oracle11DDL(this); this.dml = new Oracle11DML(this); this.dcl = null; this.tcl = new Oracle11TCL(this);
   }
+  get capabilities() {
+    return { ...super.capabilities, expressions: true, transactions: false };
+  }
+
   static async _loadClient() {
     if (!util.isDate) util.isDate = value => value instanceof Date;
     if (!oracleClient) oracleClient = await import('oracledb');

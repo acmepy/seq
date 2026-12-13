@@ -92,6 +92,36 @@ export class Model {
 
     this.primaryKeyAttribute = this.primaryKeyAttributes.length === 1 ? this.primaryKeyAttributes[0] : null;
 
+    // Schema versioning — models without a version stay outside migrations
+    this.version = options.version === undefined ? null : options.version;
+    if (this.version !== null && (!Number.isInteger(this.version) || this.version < 1)) {
+      throw new ModelError('Model version must be a positive integer', { code: 'SEQ_MODEL_INVALID_VERSION', details: { model: this.modelName || options.modelName } });
+    }
+    for (const [name, def] of Object.entries(this.rawAttributes)) {
+      const since = def.since === undefined ? 1 : def.since;
+      const version = def.version === undefined ? since : def.version;
+      if (!Number.isInteger(since) || since < 1 || !Number.isInteger(version) || version < 1 || version < since) {
+        throw new ModelError(`Attribute "${name}" has inconsistent version metadata`, {
+          code: 'SEQ_MODEL_INVALID_ATTRIBUTE_VERSION',
+          details: { model: this.modelName || options.modelName, attribute: name, since, version }
+        });
+      }
+      if (this.version !== null && version > this.version) {
+        throw new ModelError(`Attribute "${name}" version ${version} exceeds model version ${this.version}`, {
+          code: 'SEQ_MODEL_ATTRIBUTE_VERSION_AHEAD',
+          details: { model: this.modelName || options.modelName, attribute: name, since, version, modelVersion: this.version }
+        });
+      }
+      this.rawAttributes[name].since = since;
+      this.rawAttributes[name].version = version;
+      if (def.renameFrom !== undefined && (typeof def.renameFrom !== 'string' || def.renameFrom.trim() === '')) {
+        throw new ModelError(`Attribute "${name}" renameFrom must be a non-empty string`, {
+          code: 'SEQ_MODEL_INVALID_RENAME_FROM',
+          details: { model: this.modelName || options.modelName, attribute: name }
+        });
+      }
+    }
+
     // Timestamps
     const timestamps = options.timestamps !== undefined ? options.timestamps : true;
     this.options = { ...options, timestamps };

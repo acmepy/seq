@@ -162,6 +162,40 @@ export class DDLAbstract extends BaseAbstract {
   }
 
   /**
+   * Executes a raw DDL statement. Adapters backed by a SQL driver may override
+   * this with their native execution path.
+   * @param {string} sql
+   * @param {*[]} [params]
+   */
+  async execute(sql, params = []) {
+    const db = this._adapter._db;
+    if (!db || typeof db.prepare !== 'function') {
+      throw new AdapterError('DDL execute is not implemented by this adapter', { code: 'SEQ_DDL_NOT_IMPLEMENTED' });
+    }
+    return this._measureSql(sql, params, () => db.prepare(sql).run(...params));
+  }
+
+  /**
+   * Returns the real table structure in a normalized, dialect-independent
+   * shape. Adapters with richer catalogs can extend the default result.
+   * @param {string} tableName
+   * @returns {Promise<{tableName: string, columns: object[], indexes: object[], foreignKeys: object[], writable: boolean}>}
+   */
+  async inspectStructure(tableName) {
+    const described = await this.describeTable(tableName);
+    const columns = Array.isArray(described.columns)
+      ? described.columns
+      : Object.entries(described.columns || {}).map(([name, column]) => ({ name: column?.name || name, ...column }));
+    return {
+      tableName,
+      columns,
+      indexes: [],
+      foreignKeys: [],
+      writable: this._adapter.capabilities?.writable !== false
+    };
+  }
+
+  /**
    * Adds missing columns to an existing table.
    * Executes ALTER TABLE ADD COLUMN for each missing column.
    * @param {string} tableName

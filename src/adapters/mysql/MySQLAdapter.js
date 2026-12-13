@@ -32,6 +32,10 @@ export class MySQLAdapter extends BaseAdapter {
     this.tcl = new MySQLTCL(this);
   }
 
+  get capabilities() {
+    return { ...super.capabilities, expressions: true };
+  }
+
   static async _loadClient() {
     if (!mysqlClient) mysqlClient = await import('mysql2/promise');
     return mysqlClient;

@@ -42,6 +42,18 @@ export class DBFAdapter extends BaseAdapter {
     this.tcl = new DBFTCL(this);
   }
 
+  get capabilities() {
+    return {
+      ...super.capabilities,
+      writable: false,
+      addColumn: false,
+      addIndex: false,
+      addConstraint: false,
+      expressions: false,
+      transactions: false
+    };
+  }
+
   async connect() {
     try {
       await access(this.options.directory, constants.R_OK);
